@@ -100,9 +100,38 @@ if (isValidKey) {
 }
 
 // Pollux AI Copilot chat endpoint
+const sanitizeFlightTelemetry = (input: unknown): Record<string, string | number | boolean> | null => {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+
+  const allowedKeys = new Set([
+    'altitude',
+    'speed',
+    'heading',
+    'shieldStatus',
+    'hullIntegrity',
+    'fuelLevel',
+    'weaponStatus',
+    'coordinates',
+  ]);
+
+  const out: Record<string, string | number | boolean> = {};
+  for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    if (!allowedKeys.has(key)) continue;
+    if (typeof value === 'string') {
+      out[key] = value.slice(0, 200);
+    } else if (typeof value === 'number' || typeof value === 'boolean') {
+      out[key] = value;
+    }
+  }
+
+  return Object.keys(out).length ? out : null;
+};
+
 app.post('/api/pollux/chat', limitChatResources, async (req, res) => {
   try {
     const { messages, flightTelemetry } = req.body ?? {};
+    const safeFlightTelemetry = sanitizeFlightTelemetry(flightTelemetry);
+    const safeFlightTelemetry = sanitizeFlightTelemetry(flightTelemetry);
 
     if (!Array.isArray(messages) || messages.length === 0 || messages.length > MAX_CHAT_MESSAGES) {
       return res.status(400).json({ error: `Messages array must contain 1 to ${MAX_CHAT_MESSAGES} items.` });
