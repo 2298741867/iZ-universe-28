@@ -1,15 +1,16 @@
 {
-  "name": "react-example",
+  "name": "iz-universe-28-antigravity",
   "private": true,
   "version": "0.0.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
-    "start": "node server.ts",
+    "start": "tsx server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "journeys": "node journeys/run-journeys.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
