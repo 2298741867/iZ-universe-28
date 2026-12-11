@@ -749,4 +749,8 @@ Greet the pilot briefly once connected and confirm voice comms are live.`,
   });
 }
 
-startServer();
+export { app, normalizeEnvValue, sanitizeFlightTelemetry, guardApiAccess, limitChatResources };
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  startServer();
+}
