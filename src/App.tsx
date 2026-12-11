@@ -217,7 +217,7 @@ export default function App() {
           >
             <Bot className="w-4 h-4 text-cyan-400" />
             <span>Pollux AI Copilot</span>
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+            <span className="w-2 h-2 rounded-full bg-emerald-400" />
           </button>
         </div>
 
