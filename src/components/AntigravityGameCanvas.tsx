@@ -32,14 +32,49 @@ import {
   Trophy,
   VolumeX,
   Volume2,
+  Medal,
+  Globe,
 } from 'lucide-react';
 
+interface AntigravityRunSnapshot {
+  score: number;
+  distance: number;
+  nearMisses: number;
+  coresDestroyed: number;
+  shieldRepels: number;
+  difficultyTier: number;
+}
+
+function getSectorTargets(level: number) {
+  const safeLevel = Math.max(1, level);
+  return {
+    coresTarget: 4 + (safeLevel - 1) * 3,
+    distanceTarget: Number((4.0 + (safeLevel - 1) * 2.5).toFixed(1)),
+  };
+}
+
 interface AntigravityGameCanvasProps {
-  onScoreUpdate?: (score: number, distance: number, nearMisses: number, difficultyTier?: number) => void;
+  onScoreUpdate?: (
+    score: number,
+    distance: number,
+    nearMisses: number,
+    difficultyTier?: number,
+    coresDestroyed?: number,
+    shieldRepels?: number
+  ) => void;
+  onRunStart?: () => void;
+  onRunEnd?: (snapshot: AntigravityRunSnapshot) => void;
+  onSectorCleared?: (clearedSector: number, snapshot: AntigravityRunSnapshot) => void;
+  onOpenWorldExpeditions?: () => void;
+  worldsUnlocked?: boolean;
+  sectorLevel?: number;
   isFullscreen?: boolean;
   onOpenCopilot?: () => void;
   onSaveToDrive?: () => void;
   onOpenLeaderboard?: () => void;
+  onOpenMedals?: () => void;
+  unlockedMedalCount?: number;
+  totalMedalCount?: number;
 }
 
 // Pre-allocated scratch math helpers outside the 60fps loop (zero GC allocations)
@@ -85,15 +120,25 @@ interface WellObject {
   maxHealth: number;
   passed: boolean;
   nearMissTriggered: boolean;
+  repelCounted?: boolean;
   rotationSpeed: number;
 }
 
 export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
   onScoreUpdate,
+  onRunStart,
+  onRunEnd,
+  onSectorCleared,
+  onOpenWorldExpeditions,
+  worldsUnlocked = false,
+  sectorLevel: propSectorLevel = 1,
   isFullscreen = false,
   onOpenCopilot,
   onSaveToDrive,
   onOpenLeaderboard,
+  onOpenMedals,
+  unlockedMedalCount = 0,
+  totalMedalCount = 12,
 }) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
@@ -101,9 +146,12 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
   // React state for HUD
   const [isPlaying, setIsPlaying] = useState(false);
   const [isGameOver, setIsGameOver] = useState(false);
+  const [isLevelComplete, setIsLevelComplete] = useState(false);
+  const [activeSector, setActiveSector] = useState(propSectorLevel);
   const [score, setScore] = useState(0);
   const [distance, setDistance] = useState(0);
   const [nearMisses, setNearMisses] = useState(0);
+  const [coresDestroyed, setCoresDestroyed] = useState(0);
   const [shieldEnergy, setShieldEnergy] = useState(1.0);
   const [shieldActive, setShieldActive] = useState(false);
   const [shieldDepleted, setShieldDepleted] = useState(false);
@@ -140,6 +188,9 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
     score: 0,
     distance: 0,
     nearMisses: 0,
+    coresDestroyed: 0,
+    shieldRepels: 0,
+    distanceScoreSteps: 0,
     shieldEnergy: 1.0,
     shieldActive: false,
     shieldDepleted: false,
@@ -152,6 +203,7 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
     chromaticSmoothed: 0,
     gameTime: 0,
     difficultyTier: 1,
+    sectorLevel: propSectorLevel,
     scrollSpeed: 14.0,
     gravityG: 32.0,
     spawnTimer: 0,
@@ -171,9 +223,17 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
 
   const shipTargetRef = useRef(new THREE.Vector3(0, 0, 3));
   const fireLaserRef = useRef<() => void>(() => {});
-  const triggerRestartRef = useRef<(isTut?: boolean) => void>(() => {});
+  const triggerRestartRef = useRef<(isTut?: boolean, nextSector?: number) => void>(() => {});
   const onScoreUpdateRef = useRef(onScoreUpdate);
   onScoreUpdateRef.current = onScoreUpdate;
+  const onRunStartRef = useRef(onRunStart);
+  onRunStartRef.current = onRunStart;
+  const onRunEndRef = useRef(onRunEnd);
+  onRunEndRef.current = onRunEnd;
+  const onSectorClearedRef = useRef(onSectorCleared);
+  onSectorClearedRef.current = onSectorCleared;
+  const sectorPropRef = useRef(propSectorLevel);
+  sectorPropRef.current = propSectorLevel;
 
   const activateShield = useCallback((active: boolean) => {
     const s = stateRef.current;
@@ -342,7 +402,7 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 1.2;
       renderer.shadowMap.enabled = !isSoftwareGl;
-      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.shadowMap.type = THREE.PCFShadowMap;
       mount.appendChild(renderer.domElement);
       setWebglError(null);
     } catch (err) {
@@ -887,7 +947,7 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
 
-    const restart = (isTut: boolean = false) => {
+    const restart = (isTut: boolean = false, nextSector?: number) => {
       for (const well of gravityWells) scene.remove(well.group);
       gravityWells.length = 0;
       for (const laser of activeLasers) scene.remove(laser.mesh);
@@ -895,11 +955,19 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
       for (const exp of activeExplosions) scene.remove(exp.points);
       activeExplosions.length = 0;
 
+      onRunStartRef.current?.();
+
+      const chosenSector = Math.max(1, nextSector ?? sectorPropRef.current ?? 1);
+      const speedScale = 1 + Math.min(0.6, (chosenSector - 1) * 0.08);
+
       stateRef.current = {
         running: true,
         score: 0,
         distance: 0,
         nearMisses: 0,
+        coresDestroyed: 0,
+        shieldRepels: 0,
+        distanceScoreSteps: 0,
         shieldEnergy: 1.0,
         shieldActive: false,
         shieldDepleted: false,
@@ -912,10 +980,11 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
         chromaticSmoothed: 0,
         gameTime: 0,
         difficultyTier: 1,
-        scrollSpeed: isTut ? 10.0 : 14.0,
-        gravityG: isTut ? 20.0 : 32.0,
+        sectorLevel: chosenSector,
+        scrollSpeed: isTut ? 10.0 : 14.0 * speedScale,
+        gravityG: isTut ? 20.0 : 32.0 * (1 + (chosenSector - 1) * 0.05),
         spawnTimer: 0,
-        spawnInterval: 2.2,
+        spawnInterval: Math.max(1.25, 2.2 - (chosenSector - 1) * 0.12),
         lastSurgeTime: 0,
         highScore: stateRef.current.highScore,
         cameraShake: 0,
@@ -934,6 +1003,8 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
       shipGroup.rotation.set(0, 0, 0);
 
       setIsGameOver(false);
+      setIsLevelComplete(false);
+      setActiveSector(chosenSector);
       setIsPlaying(true);
       setIsTutorialActive(isTut);
       setTutorialStep(1);
@@ -941,6 +1012,7 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
       setScore(0);
       setDistance(0);
       setNearMisses(0);
+      setCoresDestroyed(0);
       setShieldEnergy(1.0);
       setShieldActive(false);
       setShieldDepleted(false);
@@ -952,9 +1024,10 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
     };
     triggerRestartRef.current = restart;
 
-    const clock = new THREE.Clock();
+    const timer = new THREE.Timer();
+    timer.connect(document);
 
-    const afterDraw = (cb: () => void) => {
+    const afterDraw = (cb: (timestamp?: number) => void) => {
       if (disposed || renderer.getContext().isContextLost()) return;
       const gl = renderer.getContext() as WebGL2RenderingContext;
       if (gl && typeof gl.fenceSync === 'function') {
@@ -970,12 +1043,12 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
             frameId = window.setTimeout(poll, 5);
           } else {
             if (sync) gl.deleteSync(sync);
-            frameId = window.setTimeout(cb, 80);
+            frameId = window.setTimeout(() => cb(performance.now()), 80);
           }
         };
         frameId = window.setTimeout(poll, 5);
       } else {
-        frameId = window.setTimeout(cb, 80);
+        frameId = window.setTimeout(() => cb(performance.now()), 80);
       }
     };
 
@@ -996,10 +1069,11 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
       }
     };
 
-    const tick = () => {
+    const tick = (timestamp?: number) => {
       if (disposed || renderer.getContext().isContextLost()) return;
-      const delta = Math.min(clock.getDelta(), 0.08);
-      const elapsed = clock.getElapsedTime();
+      timer.update(timestamp);
+      const delta = Math.min(timer.getDelta(), 0.08);
+      const elapsed = timer.getElapsed();
       const s = stateRef.current;
 
       if (!s.running) {
@@ -1019,6 +1093,11 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
 
       s.gameTime += delta;
       s.distance += (s.scrollSpeed * delta) / 100;
+      const distSteps = Math.floor(s.distance * 10);
+      if (distSteps > s.distanceScoreSteps) {
+        s.score += (distSteps - s.distanceScoreSteps) * 10;
+        s.distanceScoreSteps = distSteps;
+      }
 
       // 1. Difficulty Curve
       if (!s.isTutorial && s.gameTime - s.lastSurgeTime >= 15.0) {
@@ -1190,7 +1269,8 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
             if (well.health <= 0) {
               audioSynth.playPlanetExplosion();
               createExplosion(well.group.position, origColor);
-              s.score += 5;
+              s.score += 100;
+              s.coresDestroyed += 1;
               s.cameraShake = Math.min(s.cameraShake + 0.35, 0.7);
 
               if (s.isTutorial && s.tutorialStep === 4) {
@@ -1275,6 +1355,10 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
             peakRepelRatio = intensity;
             repelledWellTarget = well;
           }
+          if (!well.repelCounted) {
+            well.repelCounted = true;
+            s.shieldRepels += 1;
+          }
           const repelMag = intensity * 26.0;
           well.group.position.addScaledVector(_pullDir, repelMag * delta);
         } else if (dist > 0.05) {
@@ -1288,6 +1372,26 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
           s.running = false;
           setIsPlaying(false);
           setIsGameOver(true);
+          setScore(s.score);
+          setDistance(parseFloat(s.distance.toFixed(1)));
+          setNearMisses(s.nearMisses);
+          setCoresDestroyed(s.coresDestroyed);
+          onScoreUpdateRef.current?.(
+            s.score,
+            s.distance,
+            s.nearMisses,
+            s.difficultyTier,
+            s.coresDestroyed,
+            s.shieldRepels
+          );
+          onRunEndRef.current?.({
+            score: s.score,
+            distance: s.distance,
+            nearMisses: s.nearMisses,
+            coresDestroyed: s.coresDestroyed,
+            shieldRepels: s.shieldRepels,
+            difficultyTier: s.difficultyTier,
+          });
           audioSynth.playExplosion();
           s.cameraShake = 0.8;
           setEdgeFlash('danger');
@@ -1305,7 +1409,7 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
 
         if (dist <= 2.0 && !well.nearMissTriggered) {
           well.nearMissTriggered = true;
-          s.score += 1;
+          s.score += 50;
           s.nearMisses += 1;
           audioSynth.playNearMiss();
           s.cameraShake = 0.25;
@@ -1324,7 +1428,7 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
 
         if (well.group.position.z > 12.0 && !well.passed) {
           well.passed = true;
-          s.score += 1;
+          s.score += 20;
           scene.remove(well.group);
           gravityWells.splice(i, 1);
 
@@ -1410,14 +1514,59 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
         refractionPass.uniforms.uShockwaveRadius.value = s.shieldShockwaveProgress;
       }
 
+      // Check Sector / Level Objective Completion (Free Flight only)
+      const { coresTarget, distanceTarget } = getSectorTargets(s.sectorLevel);
+      if (!s.isTutorial && (s.coresDestroyed >= coresTarget || s.distance >= distanceTarget)) {
+        const snapshot: AntigravityRunSnapshot = {
+          score: s.score,
+          distance: s.distance,
+          nearMisses: s.nearMisses,
+          coresDestroyed: s.coresDestroyed,
+          shieldRepels: s.shieldRepels,
+          difficultyTier: s.difficultyTier,
+        };
+        s.running = false;
+        setIsPlaying(false);
+        setIsLevelComplete(true);
+        setScore(s.score);
+        setDistance(parseFloat(s.distance.toFixed(1)));
+        setNearMisses(s.nearMisses);
+        setCoresDestroyed(s.coresDestroyed);
+        onScoreUpdateRef.current?.(
+          s.score,
+          s.distance,
+          s.nearMisses,
+          s.difficultyTier,
+          s.coresDestroyed,
+          s.shieldRepels
+        );
+        onRunEndRef.current?.(snapshot);
+        onSectorClearedRef.current?.(s.sectorLevel, snapshot);
+        audioSynth.playStepChime();
+        setEdgeFlash('shield');
+        window.setTimeout(() => setEdgeFlash(null), 450);
+        renderScene();
+        if (isSoftwareGl) afterDraw(tick);
+        else frameId = requestAnimationFrame(tick);
+        return;
+      }
+
       // Periodic React HUD Sync
       setScore(s.score);
       setDistance(parseFloat(s.distance.toFixed(1)));
       setNearMisses(s.nearMisses);
+      setCoresDestroyed(s.coresDestroyed);
       setShieldEnergy(s.shieldEnergy);
 
       if (onScoreUpdateRef.current) {
-        onScoreUpdateRef.current(s.score, s.distance, s.nearMisses, s.difficultyTier);
+        onScoreUpdateRef.current(
+          s.score,
+          s.distance,
+          s.nearMisses,
+          s.difficultyTier,
+          s.coresDestroyed,
+          s.shieldRepels
+        );
       }
 
       renderScene();
@@ -1441,6 +1590,7 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
 
     return () => {
       disposed = true;
+      timer.dispose();
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost, false);
@@ -1487,13 +1637,19 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
     };
   }, [activateShield, handleToggleVoice]);
 
-  const handleStartGame = useCallback((isTutorial: boolean = false) => {
-    triggerRestartRef.current(isTutorial);
+  const handleStartGame = useCallback((isTutorial: boolean = false, nextSector?: number) => {
+    triggerRestartRef.current(isTutorial, nextSector);
   }, []);
 
   const handleSkipTutorial = useCallback(() => {
     triggerRestartRef.current(false);
   }, []);
+
+  const { coresTarget, distanceTarget } = getSectorTargets(activeSector);
+  const sectorProgressPct = Math.min(
+    100,
+    Math.round(Math.max(coresDestroyed / coresTarget, distance / distanceTarget) * 100)
+  );
 
   return (
     <div
@@ -1510,7 +1666,7 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
             <h3 className="text-base font-bold text-amber-300">3D Graphics Context Unavailable</h3>
             <p className="text-xs text-slate-400">
               Your browser or GPU driver blocked WebGL initialization ({webglError}). You can still view the
-              Leaderboard, Google Drive App, and Graviton Telemetry tabs.
+              Leaderboard, Global World Expeditions, Google Drive App, and Graviton Telemetry tabs.
             </p>
           </div>
         </div>
@@ -1543,7 +1699,7 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
       <div className="absolute inset-0 pointer-events-none p-5 flex flex-col justify-between z-20">
         {/* Top HUD Metrics Bar */}
         <div className="flex justify-between items-start gap-4 flex-wrap">
-          <div className="flex gap-2.5">
+          <div className="flex flex-wrap gap-2.5">
             <div className="bg-slate-900/90 border border-white/10 rounded-xl px-3.5 py-2 min-w-[90px]">
               <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Score</div>
               <div className="text-2xl font-bold font-mono-num text-white leading-tight">{score}</div>
@@ -1561,10 +1717,39 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
               <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Near Misses</div>
               <div className="text-2xl font-bold font-mono-num text-emerald-400 leading-tight">{nearMisses}</div>
             </div>
+
+            <div className="bg-slate-900/90 border border-white/10 rounded-xl px-3.5 py-2 min-w-[140px] hidden sm:block">
+              <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                <span>Sector {activeSector}</span>
+                <span className="text-cyan-300 font-mono-num">{sectorProgressPct}%</span>
+              </div>
+              <div className="text-sm font-bold font-mono-num text-amber-300 leading-tight mt-0.5">
+                {coresDestroyed}/{coresTarget} Cores <span className="text-slate-500 font-sans font-normal">or</span> {distanceTarget} AU
+              </div>
+              <div className="w-full h-1 bg-slate-950 rounded-full overflow-hidden mt-1">
+                <div
+                  className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-150"
+                  style={{ width: `${sectorProgressPct}%` }}
+                />
+              </div>
+            </div>
           </div>
 
           {/* Right Top Action & Shield Cluster */}
           <div className="flex items-center gap-2.5">
+            {onOpenMedals && (
+              <button
+                onClick={onOpenMedals}
+                className="pointer-events-auto px-3 py-1.5 rounded-xl bg-slate-900/90 border border-amber-500/35 text-amber-300 hover:text-white hover:border-amber-400 text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer shadow-md whitespace-nowrap"
+                title="Open Achievement Medals"
+              >
+                <Medal className="w-3.5 h-3.5 text-amber-400" />
+                <span className="font-mono-num">
+                  {unlockedMedalCount}/{totalMedalCount}
+                </span>
+              </button>
+            )}
+
             <button
               onClick={() => setShowAudioSettings(!showAudioSettings)}
               className="pointer-events-auto p-2 rounded-xl bg-slate-900/90 border border-white/10 text-slate-300 hover:text-white hover:border-cyan-500/40 transition-colors shadow-md cursor-pointer"
@@ -1945,15 +2130,14 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
       )}
 
       {/* Start / Intro Screen */}
-      {!isPlaying && !isGameOver && (
+      {!isPlaying && !isGameOver && !isLevelComplete && (
         <div className="absolute inset-0 bg-slate-950/90 z-30 flex items-center justify-center p-6">
           <div className="max-w-lg w-full bg-slate-900/95 border border-sky-500/30 rounded-2xl p-8 text-center shadow-2xl shadow-sky-500/10">
             <h2 className="text-3xl font-black font-display tracking-widest text-transparent bg-clip-text bg-gradient-to-r from-sky-400 via-indigo-400 to-purple-400 mb-2 uppercase">
-              Antigravity
+              Antigravity · Sector {activeSector}
             </h2>
             <p className="text-xs text-slate-300 mb-6 leading-relaxed">
-              Navigate an experimental neon starcraft through procedural gravity wells.
-              Engage your refractive antigravity shield to repel vortexes, harden your hull at full charge, and talk live with Pollux AI while flying.
+              Destroy {coresTarget} planetary cores or fly {distanceTarget} AU to clear Sector {activeSector} and unlock Earth Telemetry &amp; Terraform World Expeditions.
             </p>
 
             <div className="grid grid-cols-2 gap-3 text-left mb-6 text-xs">
@@ -1984,12 +2168,91 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
               </button>
 
               <button
-                onClick={() => handleStartGame(false)}
+                onClick={() => handleStartGame(false, activeSector)}
                 className="flex-1 py-3 px-4 rounded-xl font-bold text-xs text-white bg-gradient-to-r from-sky-500 to-indigo-600 hover:from-sky-400 hover:to-indigo-500 shadow-lg shadow-indigo-500/30 transition-all flex items-center justify-center gap-2 cursor-pointer"
               >
                 <Play className="w-4 h-4 fill-current" />
-                <span>ENGAGE FREE FLIGHT</span>
+                <span>ENGAGE SECTOR {activeSector}</span>
               </button>
+            </div>
+
+            {worldsUnlocked && onOpenWorldExpeditions && (
+              <button
+                onClick={onOpenWorldExpeditions}
+                className="w-full mt-3 py-2.5 px-4 rounded-xl font-bold text-xs text-emerald-300 bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-500/40 transition-all flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Globe className="w-4 h-4 text-emerald-400" />
+                <span>TRAVEL TO GLOBAL WORLD EXPEDITIONS (UNLOCKED)</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Level Complete / Sector Cleared Overlay */}
+      {isLevelComplete && (
+        <div className="absolute inset-0 bg-slate-950/92 z-30 flex items-center justify-center p-6">
+          <div className="max-w-lg w-full bg-slate-900 border border-emerald-400/50 rounded-2xl p-8 text-center shadow-2xl shadow-emerald-500/20">
+            <div className="text-[11px] font-bold uppercase tracking-widest text-emerald-400 mb-1">
+              Objective Achieved · Jump Gate Open
+            </div>
+            <h3 className="text-2xl font-extrabold font-display tracking-wider text-white mb-2 uppercase">
+              Sector {activeSector} Cleared
+            </h3>
+            <p className="text-xs text-slate-300 mb-6">
+              You conquered Sector {activeSector}. All planetary Telemetry &amp; Terraform World Expeditions across the globe are now open for live Genie 4 flight!
+            </p>
+
+            <div className="grid grid-cols-2 gap-3 text-left mb-6">
+              <div className="bg-slate-800/70 border border-slate-700/60 p-3 rounded-xl">
+                <div className="text-[10px] text-slate-400 font-semibold uppercase">Flight Score</div>
+                <div className="text-2xl font-bold font-mono-num text-white">{score.toLocaleString()}</div>
+              </div>
+              <div className="bg-slate-800/70 border border-slate-700/60 p-3 rounded-xl">
+                <div className="text-[10px] text-slate-400 font-semibold uppercase">Distance</div>
+                <div className="text-2xl font-bold font-mono-num text-cyan-300">
+                  {distance.toFixed(1)}
+                  <span className="text-xs font-sans text-slate-400 ml-1">AU</span>
+                </div>
+              </div>
+              <div className="bg-slate-800/70 border border-slate-700/60 p-3 rounded-xl">
+                <div className="text-[10px] text-slate-400 font-semibold uppercase">Cores Destroyed</div>
+                <div className="text-2xl font-bold font-mono-num text-amber-300">{coresDestroyed}</div>
+              </div>
+              <div className="bg-slate-800/70 border border-slate-700/60 p-3 rounded-xl">
+                <div className="text-[10px] text-slate-400 font-semibold uppercase">Near Misses</div>
+                <div className="text-2xl font-bold font-mono-num text-emerald-400">{nearMisses}</div>
+              </div>
+            </div>
+
+            {onOpenWorldExpeditions && (
+              <button
+                onClick={onOpenWorldExpeditions}
+                className="w-full mb-3 py-3 px-4 rounded-xl font-bold text-xs text-slate-950 bg-gradient-to-r from-emerald-400 via-cyan-400 to-sky-400 hover:from-emerald-300 hover:to-sky-300 shadow-lg shadow-emerald-500/25 transition-all flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Globe className="w-4 h-4" />
+                <span>TRAVEL TO DIFFERENT PARTS OF THE WORLD (TELEMETRY + TERRAFORM)</span>
+              </button>
+            )}
+
+            <div className="flex gap-3">
+              <button
+                onClick={() => handleStartGame(false, activeSector + 1)}
+                className="flex-1 py-2.5 px-4 rounded-xl font-bold text-xs text-white bg-indigo-600 hover:bg-indigo-500 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <ArrowRight className="w-4 h-4" />
+                <span>ADVANCE TO SECTOR {activeSector + 1}</span>
+              </button>
+
+              {onOpenLeaderboard && (
+                <button
+                  onClick={onOpenLeaderboard}
+                  className="flex-1 py-2.5 px-4 rounded-xl font-bold text-xs text-amber-300 bg-amber-950/70 hover:bg-amber-900/70 border border-amber-500/40 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Trophy className="w-4 h-4 text-amber-400" />
+                  <span>LEADERBOARD</span>
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -2006,8 +2269,8 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
 
             <div className="grid grid-cols-2 gap-3 text-left mb-6">
               <div className="bg-slate-800/70 border border-slate-700/60 p-3 rounded-xl">
-                <div className="text-[10px] text-slate-400 font-semibold uppercase">Wells Evaded</div>
-                <div className="text-2xl font-bold font-mono-num text-white">{score}</div>
+                <div className="text-[10px] text-slate-400 font-semibold uppercase">Flight Score</div>
+                <div className="text-2xl font-bold font-mono-num text-white">{score.toLocaleString()}</div>
               </div>
               <div className="bg-slate-800/70 border border-slate-700/60 p-3 rounded-xl">
                 <div className="text-[10px] text-slate-400 font-semibold uppercase">Distance</div>
@@ -2021,8 +2284,10 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
                 <div className="text-2xl font-bold font-mono-num text-emerald-400">{nearMisses}</div>
               </div>
               <div className="bg-slate-800/70 border border-slate-700/60 p-3 rounded-xl">
-                <div className="text-[10px] text-slate-400 font-semibold uppercase">Surge Tier</div>
-                <div className="text-2xl font-bold font-mono-num text-sky-400">T-{stateRef.current.difficultyTier}</div>
+                <div className="text-[10px] text-slate-400 font-semibold uppercase">Cores · Tier</div>
+                <div className="text-2xl font-bold font-mono-num text-amber-300">
+                  {coresDestroyed} <span className="text-xs text-sky-400 font-semibold">· T-{stateRef.current.difficultyTier}</span>
+                </div>
               </div>
             </div>
 
@@ -2044,15 +2309,27 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
               </button>
             </div>
 
-            {onOpenLeaderboard && (
-              <button
-                onClick={onOpenLeaderboard}
-                className="w-full mt-3 py-2.5 px-4 rounded-xl font-bold text-xs text-amber-300 bg-amber-950/70 hover:bg-amber-900/70 border border-amber-500/40 transition-all flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Trophy className="w-4 h-4 text-amber-400" />
-                <span>SUBMIT SCORE TO LEADERBOARD</span>
-              </button>
-            )}
+            <div className="flex gap-2.5 mt-3">
+              {onOpenMedals && (
+                <button
+                  onClick={onOpenMedals}
+                  className="flex-1 py-2.5 px-3 rounded-xl font-bold text-xs text-amber-200 bg-slate-800 hover:bg-slate-700 border border-amber-500/40 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Medal className="w-4 h-4 text-amber-400" />
+                  <span>MEDALS ({unlockedMedalCount}/{totalMedalCount})</span>
+                </button>
+              )}
+
+              {onOpenLeaderboard && (
+                <button
+                  onClick={onOpenLeaderboard}
+                  className="flex-1 py-2.5 px-3 rounded-xl font-bold text-xs text-amber-300 bg-amber-950/70 hover:bg-amber-900/70 border border-amber-500/40 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Trophy className="w-4 h-4 text-amber-400" />
+                  <span>LEADERBOARD</span>
+                </button>
+              )}
+            </div>
 
             {onSaveToDrive && (
               <button

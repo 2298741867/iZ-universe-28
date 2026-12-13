@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
-import { Navigation } from './components/Navigation';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { User } from 'firebase/auth';
+import { AppTab, Navigation } from './components/Navigation';
 import { AntigravityGameCanvas } from './components/AntigravityGameCanvas';
 import { PlanetaryMeshCanvas } from './components/PlanetaryMeshCanvas';
 import { CloudNodeInspector } from './components/CloudNodeInspector';
@@ -8,38 +9,415 @@ import { StandaloneGameModal } from './components/StandaloneGameModal';
 import { PolluxCopilotModal } from './components/PolluxCopilotModal';
 import { GoogleDriveWorkspace } from './components/GoogleDriveWorkspace';
 import { LeaderboardPanel } from './components/LeaderboardPanel';
+import { AchievementMedalsPanel } from './components/AchievementMedalsPanel';
+import { AchievementToast } from './components/AchievementToast';
+import { WorldExpeditionPanel } from './components/WorldExpeditionPanel';
 import { INITIAL_CLOUD_NODES, INITIAL_NETWORK_CONNECTIONS } from './data/mockCloudMesh';
 import { CloudNode } from './types/cloud';
+import {
+  AchievementDefinition,
+  PilotAchievementStore,
+  RunTelemetrySnapshot
+} from './types/achievements';
+import {
+  ACHIEVEMENT_CATALOG,
+  combineBaselineWithActiveRun,
+  commitRunToBaseline,
+  computeAchievementProgressList,
+  evaluateNewUnlocks,
+  fetchCloudAchievements,
+  loadLocalAchievementStore,
+  mergeStores,
+  resetAllAchievements,
+  saveLocalAchievementStore,
+  syncAchievementsToCloud
+} from './services/achievements';
+import { onDriveAuthStateChanged, signInWithGoogle } from './services/firebase';
 import { audioSynth } from './utils/audio';
-import { Rocket, Globe, Shield, Activity, Download, ChevronUp, ChevronDown, Bot, Music, Crosshair, Award, HardDrive, Trophy } from 'lucide-react';
+import {
+  Rocket,
+  Globe,
+  Activity,
+  Download,
+  ChevronUp,
+  ChevronDown,
+  Bot,
+  Music,
+  Crosshair,
+  Award,
+  HardDrive,
+  Trophy,
+  Medal,
+  Compass
+} from 'lucide-react';
+
+const SECTOR_STORAGE_KEY = 'ag_highest_sector_cleared_v1';
+
+function loadHighestSectorCleared(): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const raw = window.localStorage.getItem(SECTOR_STORAGE_KEY);
+    const parsed = raw ? Number(raw) : 0;
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+  } catch {
+    return 0;
+  }
+}
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'flight' | 'planetary' | 'telemetry' | 'leaderboard' | 'drive' | 'export'>('flight');
+  const [activeTab, setActiveTab] = useState<AppTab>('flight');
   const [audioEnabled, setAudioEnabled] = useState(true);
   const [cloudNodes, setCloudNodes] = useState<CloudNode[]>(INITIAL_CLOUD_NODES);
   const [selectedNode, setSelectedNode] = useState<CloudNode | null>(INITIAL_CLOUD_NODES[0]);
   const [isDockCollapsed, setIsDockCollapsed] = useState(false);
   const [isCopilotOpen, setIsCopilotOpen] = useState(false);
 
-  // Live flight telemetry for Pollux AI Copilot
+  const [highestSectorCleared, setHighestSectorCleared] = useState<number>(() =>
+    loadHighestSectorCleared()
+  );
+  const [currentSectorLevel, setCurrentSectorLevel] = useState<number>(() =>
+    Math.max(1, loadHighestSectorCleared() + 1)
+  );
+
+  // Firebase User & Achievement Store state
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const [achievementStore, setAchievementStore] = useState<PilotAchievementStore>(() =>
+    loadLocalAchievementStore()
+  );
+  const achievementStoreRef = useRef<PilotAchievementStore>(achievementStore);
+  achievementStoreRef.current = achievementStore;
+
+  const [toastQueue, setToastQueue] = useState<AchievementDefinition[]>([]);
+
+  // Active flight run telemetry
   const [telemetry, setTelemetry] = useState({
     score: 0,
     distance: 0,
     nearMisses: 0,
+    coresDestroyed: 0,
+    shieldRepels: 0,
     shieldEnergy: 1.0,
     difficultyTier: 1,
     speed: 14.0
   });
 
-  const handleScoreUpdate = (score: number, distance: number, nearMisses: number, difficultyTier?: number) => {
-    setTelemetry((prev) => ({
-      ...prev,
-      score,
-      distance,
-      nearMisses,
-      difficultyTier: difficultyTier ?? prev.difficultyTier
-    }));
-  };
+  const runActiveRef = useRef(false);
+  const latestRunRef = useRef<RunTelemetrySnapshot>({
+    score: 0,
+    distance: 0,
+    nearMisses: 0,
+    coresDestroyed: 0,
+    shieldRepels: 0,
+    difficultyTier: 1
+  });
+
+  // Auto-dismiss active medal unlock toast after 5 seconds
+  useEffect(() => {
+    if (toastQueue.length === 0) return;
+    const timer = window.setTimeout(() => {
+      setToastQueue((prev) => prev.slice(1));
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [toastQueue]);
+
+  // Subscribe to Firebase auth and merge cloud achievement progress on sign-in
+  useEffect(() => {
+    const unsub = onDriveAuthStateChanged(async (user) => {
+      setAuthUser(user);
+      if (!user || !user.emailVerified) return;
+
+      setCloudSyncing(true);
+      setCloudSyncError(null);
+      try {
+        const cloudData = await fetchCloudAchievements(user.uid);
+        if (cloudData) {
+          const merged = mergeStores(achievementStoreRef.current, cloudData);
+          achievementStoreRef.current = merged;
+          setAchievementStore(merged);
+          saveLocalAchievementStore(merged);
+
+          const needsUpload =
+            merged.unlockedIds.length > cloudData.unlockedIds.length ||
+            merged.baseline.totalScore > cloudData.stats.totalScore ||
+            merged.baseline.totalNearMisses > cloudData.stats.totalNearMisses ||
+            merged.baseline.totalCoresDestroyed > cloudData.stats.totalCoresDestroyed;
+
+          if (needsUpload) {
+            await syncAchievementsToCloud(merged.baseline, merged.unlockedIds);
+          }
+        } else {
+          const current = achievementStoreRef.current;
+          const hasLocalProgress =
+            current.unlockedIds.length > 0 ||
+            current.baseline.totalScore > 0 ||
+            current.baseline.totalFlights > 0;
+          if (hasLocalProgress) {
+            await syncAchievementsToCloud(current.baseline, current.unlockedIds);
+          }
+        }
+      } catch (err: unknown) {
+        let msg = err instanceof Error ? err.message : 'Unable to sync achievements.';
+        try {
+          const parsed = JSON.parse(msg);
+          msg = parsed.error || msg;
+        } catch {
+          // Keep string message
+        }
+        setCloudSyncError(msg);
+      } finally {
+        setCloudSyncing(false);
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  const persistStoreAndSync = useCallback((nextStore: PilotAchievementStore) => {
+    achievementStoreRef.current = nextStore;
+    setAchievementStore(nextStore);
+    saveLocalAchievementStore(nextStore);
+
+    if (authUser && authUser.emailVerified) {
+      setCloudSyncing(true);
+      void syncAchievementsToCloud(nextStore.baseline, nextStore.unlockedIds)
+        .then(() => setCloudSyncError(null))
+        .catch((err: unknown) => {
+          let msg = err instanceof Error ? err.message : 'Failed to save cloud medals.';
+          try {
+            const parsed = JSON.parse(msg);
+            msg = parsed.error || msg;
+          } catch {
+            // Keep string
+          }
+          setCloudSyncError(msg);
+        })
+        .finally(() => setCloudSyncing(false));
+    }
+  }, [authUser]);
+
+  const applyNewUnlocks = useCallback(
+    (effectiveStats: ReturnType<typeof combineBaselineWithActiveRun>, persistCloudOnUnlock: boolean) => {
+      const store = achievementStoreRef.current;
+      const newUnlocks = evaluateNewUnlocks(effectiveStats, store.unlockedIds);
+      if (newUnlocks.length === 0) return false;
+
+      const nowIso = new Date().toISOString();
+      const nextUnlockedIds = [...store.unlockedIds];
+      const nextAtMap = { ...store.unlockedAtMap };
+      for (const medal of newUnlocks) {
+        if (!nextUnlockedIds.includes(medal.id)) {
+          nextUnlockedIds.push(medal.id);
+          nextAtMap[medal.id] = nowIso;
+        }
+      }
+
+      const nextStore: PilotAchievementStore = {
+        baseline: store.baseline,
+        unlockedIds: nextUnlockedIds,
+        unlockedAtMap: nextAtMap
+      };
+      achievementStoreRef.current = nextStore;
+      setAchievementStore(nextStore);
+      saveLocalAchievementStore(nextStore);
+
+      audioSynth.playStepChime();
+      setToastQueue((prev) => [...prev, ...newUnlocks]);
+
+      if (persistCloudOnUnlock && authUser && authUser.emailVerified) {
+        void syncAchievementsToCloud(effectiveStats, nextUnlockedIds).catch(() => {});
+      }
+      return true;
+    },
+    [authUser]
+  );
+
+  const handleRunStart = useCallback(() => {
+    // Commit any unfinished active run before resetting buffers
+    if (runActiveRef.current) {
+      const finished = latestRunRef.current;
+      const didProgress =
+        finished.score > 0 ||
+        finished.distance > 0.05 ||
+        finished.nearMisses > 0 ||
+        finished.coresDestroyed > 0;
+      if (didProgress) {
+        const current = achievementStoreRef.current;
+        const nextBaseline = commitRunToBaseline(current.baseline, finished);
+        const extraUnlocks = evaluateNewUnlocks(nextBaseline, current.unlockedIds);
+        const nowIso = new Date().toISOString();
+        const nextIds = [...current.unlockedIds];
+        const nextAt = { ...current.unlockedAtMap };
+        for (const m of extraUnlocks) {
+          if (!nextIds.includes(m.id)) {
+            nextIds.push(m.id);
+            nextAt[m.id] = nowIso;
+          }
+        }
+        persistStoreAndSync({ baseline: nextBaseline, unlockedIds: nextIds, unlockedAtMap: nextAt });
+        if (extraUnlocks.length > 0) {
+          setToastQueue((prev) => [...prev, ...extraUnlocks]);
+        }
+      }
+    }
+
+    runActiveRef.current = true;
+    latestRunRef.current = {
+      score: 0,
+      distance: 0,
+      nearMisses: 0,
+      coresDestroyed: 0,
+      shieldRepels: 0,
+      difficultyTier: 1
+    };
+  }, [persistStoreAndSync]);
+
+  const handleRunEnd = useCallback(
+    (snapshot: RunTelemetrySnapshot) => {
+      runActiveRef.current = false;
+      latestRunRef.current = snapshot;
+
+      const current = achievementStoreRef.current;
+      const nextBaseline = commitRunToBaseline(current.baseline, snapshot);
+      const extraUnlocks = evaluateNewUnlocks(nextBaseline, current.unlockedIds);
+      const nowIso = new Date().toISOString();
+      const nextIds = [...current.unlockedIds];
+      const nextAt = { ...current.unlockedAtMap };
+      for (const m of extraUnlocks) {
+        if (!nextIds.includes(m.id)) {
+          nextIds.push(m.id);
+          nextAt[m.id] = nowIso;
+        }
+      }
+
+      persistStoreAndSync({
+        baseline: nextBaseline,
+        unlockedIds: nextIds,
+        unlockedAtMap: nextAt
+      });
+
+      if (extraUnlocks.length > 0) {
+        audioSynth.playStepChime();
+        setToastQueue((prev) => [...prev, ...extraUnlocks]);
+      }
+    },
+    [persistStoreAndSync]
+  );
+
+  const handleScoreUpdate = useCallback(
+    (
+      score: number,
+      distance: number,
+      nearMisses: number,
+      difficultyTier?: number,
+      coresDestroyed?: number,
+      shieldRepels?: number
+    ) => {
+      const snapshot: RunTelemetrySnapshot = {
+        score,
+        distance,
+        nearMisses,
+        coresDestroyed: coresDestroyed ?? latestRunRef.current.coresDestroyed,
+        shieldRepels: shieldRepels ?? latestRunRef.current.shieldRepels,
+        difficultyTier: difficultyTier ?? latestRunRef.current.difficultyTier
+      };
+      latestRunRef.current = snapshot;
+      runActiveRef.current = true;
+
+      setTelemetry((prev) => ({
+        ...prev,
+        score,
+        distance,
+        nearMisses,
+        coresDestroyed: snapshot.coresDestroyed,
+        shieldRepels: snapshot.shieldRepels,
+        difficultyTier: snapshot.difficultyTier
+      }));
+
+      const effective = combineBaselineWithActiveRun(achievementStoreRef.current.baseline, snapshot);
+      applyNewUnlocks(effective, true);
+    },
+    [applyNewUnlocks]
+  );
+
+  const effectiveStats = useMemo(() => {
+    const active = runActiveRef.current
+      ? {
+          score: telemetry.score,
+          distance: telemetry.distance,
+          nearMisses: telemetry.nearMisses,
+          coresDestroyed: telemetry.coresDestroyed,
+          shieldRepels: telemetry.shieldRepels,
+          difficultyTier: telemetry.difficultyTier
+        }
+      : null;
+    return combineBaselineWithActiveRun(achievementStore.baseline, active);
+  }, [achievementStore.baseline, telemetry]);
+
+  const achievementProgressList = useMemo(
+    () =>
+      computeAchievementProgressList(
+        effectiveStats,
+        achievementStore.unlockedIds,
+        achievementStore.unlockedAtMap
+      ),
+    [effectiveStats, achievementStore.unlockedIds, achievementStore.unlockedAtMap]
+  );
+
+  const unlockedMedalCount = useMemo(
+    () => achievementProgressList.filter((item) => item.unlocked).length,
+    [achievementProgressList]
+  );
+
+  const handleResetAchievements = useCallback(async () => {
+    const cleared = await resetAllAchievements(Boolean(authUser));
+    runActiveRef.current = false;
+    latestRunRef.current = {
+      score: 0,
+      distance: 0,
+      nearMisses: 0,
+      coresDestroyed: 0,
+      shieldRepels: 0,
+      difficultyTier: 1
+    };
+    setAchievementStore(cleared);
+    achievementStoreRef.current = cleared;
+    setToastQueue([]);
+  }, [authUser]);
+
+  const handleSignInMedals = useCallback(async () => {
+    try {
+      await signInWithGoogle();
+    } catch (err: unknown) {
+      setCloudSyncError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+    }
+  }, []);
+
+  // Sector Progression & Global World Expeditions
+  const handleSectorCleared = useCallback(
+    (clearedSector: number, snapshot: RunTelemetrySnapshot) => {
+      handleRunEnd(snapshot);
+      audioSynth.playStepChime();
+      setHighestSectorCleared((prev) => {
+        const next = Math.max(prev, clearedSector);
+        try {
+          window.localStorage.setItem(SECTOR_STORAGE_KEY, String(next));
+        } catch {
+          // Ignore storage quota errors
+        }
+        return next;
+      });
+      setCurrentSectorLevel(clearedSector + 1);
+    },
+    [handleRunEnd]
+  );
+
+  const handlePlaySector = useCallback((sector?: number) => {
+    if (typeof sector === 'number' && sector >= 1) {
+      setCurrentSectorLevel(sector);
+    }
+    setActiveTab('flight');
+  }, []);
 
   // Audio Toggle
   const handleToggleAudio = () => {
@@ -130,16 +508,31 @@ export default function App() {
         audioEnabled={audioEnabled}
         onToggleAudio={handleToggleAudio}
         onTriggerFlight={() => setActiveTab('flight')}
+        unlockedMedalCount={unlockedMedalCount}
+        totalMedalCount={ACHIEVEMENT_CATALOG.length}
+        worldsUnlocked={highestSectorCleared >= 1}
+        highestSectorCleared={highestSectorCleared}
+      />
+
+      {/* Non-Blocking Live Achievement Unlock Toast */}
+      <AchievementToast
+        achievement={toastQueue[0] ?? null}
+        queueCount={toastQueue.length}
+        onDismiss={() => setToastQueue((prev) => prev.slice(1))}
+        onViewMedals={() => {
+          setToastQueue((prev) => prev.slice(1));
+          setActiveTab('medals');
+        }}
       />
 
       {/* Main Container */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8 pb-32">
         {/* Mode Switcher Tabs */}
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-2 p-1.5 bg-slate-900 border border-slate-800 rounded-xl w-fit">
+          <div className="flex flex-wrap items-center gap-1.5 p-1.5 bg-slate-900 border border-slate-800 rounded-xl w-fit">
             <button
               onClick={() => setActiveTab('flight')}
-              className={`px-4 py-2 text-xs font-semibold rounded-lg transition-all flex items-center gap-2 cursor-pointer ${
+              className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap ${
                 activeTab === 'flight'
                   ? 'bg-cyan-500 text-slate-950 shadow-sm shadow-cyan-500/30 font-bold'
                   : 'text-slate-400 hover:text-white'
@@ -150,20 +543,32 @@ export default function App() {
             </button>
 
             <button
+              onClick={() => setActiveTab('worlds')}
+              className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap ${
+                activeTab === 'worlds'
+                  ? 'bg-emerald-400 text-slate-950 shadow-sm shadow-emerald-400/30 font-bold'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <Compass className="w-3.5 h-3.5" />
+              <span>World Map</span>
+            </button>
+
+            <button
               onClick={() => setActiveTab('planetary')}
-              className={`px-4 py-2 text-xs font-semibold rounded-lg transition-all flex items-center gap-2 cursor-pointer ${
+              className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap ${
                 activeTab === 'planetary'
                   ? 'bg-cyan-500 text-slate-950 shadow-sm shadow-cyan-500/30 font-bold'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
               <Globe className="w-3.5 h-3.5" />
-              <span>Planetary Multi-Cloud Mesh</span>
+              <span>Planetary Mesh</span>
             </button>
 
             <button
               onClick={() => setActiveTab('telemetry')}
-              className={`px-4 py-2 text-xs font-semibold rounded-lg transition-all flex items-center gap-2 cursor-pointer ${
+              className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap ${
                 activeTab === 'telemetry'
                   ? 'bg-cyan-500 text-slate-950 shadow-sm shadow-cyan-500/30 font-bold'
                   : 'text-slate-400 hover:text-white'
@@ -174,8 +579,20 @@ export default function App() {
             </button>
 
             <button
+              onClick={() => setActiveTab('medals')}
+              className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap ${
+                activeTab === 'medals'
+                  ? 'bg-amber-400 text-slate-950 shadow-sm shadow-amber-400/30 font-bold'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <Medal className="w-3.5 h-3.5" />
+              <span>Medals ({unlockedMedalCount}/{ACHIEVEMENT_CATALOG.length})</span>
+            </button>
+
+            <button
               onClick={() => setActiveTab('leaderboard')}
-              className={`px-4 py-2 text-xs font-semibold rounded-lg transition-all flex items-center gap-2 cursor-pointer ${
+              className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap ${
                 activeTab === 'leaderboard'
                   ? 'bg-amber-400 text-slate-950 shadow-sm shadow-amber-400/30 font-bold'
                   : 'text-slate-400 hover:text-white'
@@ -187,26 +604,26 @@ export default function App() {
 
             <button
               onClick={() => setActiveTab('drive')}
-              className={`px-4 py-2 text-xs font-semibold rounded-lg transition-all flex items-center gap-2 cursor-pointer ${
+              className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap ${
                 activeTab === 'drive'
                   ? 'bg-cyan-500 text-slate-950 shadow-sm shadow-cyan-500/30 font-bold'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
               <HardDrive className="w-3.5 h-3.5" />
-              <span>Google Drive App</span>
+              <span>Google Drive</span>
             </button>
 
             <button
               onClick={() => setActiveTab('export')}
-              className={`px-4 py-2 text-xs font-semibold rounded-lg transition-all flex items-center gap-2 cursor-pointer ${
+              className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap ${
                 activeTab === 'export'
                   ? 'bg-cyan-500 text-slate-950 shadow-sm shadow-cyan-500/30 font-bold'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Standalone HTML5 Game</span>
+              <span>HTML5 Export</span>
             </button>
           </div>
 
@@ -248,9 +665,18 @@ export default function App() {
             {/* Embedded High-Performance Three.js Game */}
             <AntigravityGameCanvas
               onScoreUpdate={handleScoreUpdate}
+              onRunStart={handleRunStart}
+              onRunEnd={handleRunEnd}
+              onSectorCleared={handleSectorCleared}
+              onOpenWorldExpeditions={() => setActiveTab('worlds')}
+              worldsUnlocked={highestSectorCleared >= 1}
+              sectorLevel={currentSectorLevel}
               onOpenCopilot={() => setIsCopilotOpen(true)}
               onSaveToDrive={() => setActiveTab('drive')}
               onOpenLeaderboard={() => setActiveTab('leaderboard')}
+              onOpenMedals={() => setActiveTab('medals')}
+              unlockedMedalCount={unlockedMedalCount}
+              totalMedalCount={ACHIEVEMENT_CATALOG.length}
             />
 
             {/* Feature Highlights Strip */}
@@ -292,6 +718,15 @@ export default function App() {
               </div>
             </div>
           </section>
+        )}
+
+        {/* View 1.5: Global World Expeditions (Telemetry + Terraform + Genie 4 Playable Worlds) */}
+        {activeTab === 'worlds' && (
+          <WorldExpeditionPanel
+            cloudNodes={cloudNodes}
+            highestSectorCleared={highestSectorCleared}
+            onPlaySector={handlePlaySector}
+          />
         )}
 
         {/* View 2: Planetary Multi-Cloud Mesh & Node Inspector */}
@@ -437,6 +872,22 @@ export default function App() {
           </section>
         )}
 
+        {/* View 3.25: Achievement Medals & Milestones */}
+        {activeTab === 'medals' && (
+          <section className="space-y-6">
+            <AchievementMedalsPanel
+              progressList={achievementProgressList}
+              effectiveStats={effectiveStats}
+              user={authUser}
+              cloudSyncing={cloudSyncing}
+              cloudSyncError={cloudSyncError}
+              onSignIn={handleSignInMedals}
+              onResetProgress={handleResetAchievements}
+              onPlayFlight={() => setActiveTab('flight')}
+            />
+          </section>
+        )}
+
         {/* View 3.5: Firestore Persistent High-Score Leaderboard */}
         {activeTab === 'leaderboard' && (
           <section className="space-y-6">
@@ -496,12 +947,30 @@ export default function App() {
                 Flight
               </button>
               <button
+                onClick={() => setActiveTab('worlds')}
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1 ${
+                  activeTab === 'worlds' ? 'bg-emerald-400 text-slate-950 font-bold' : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <Compass className="w-3 h-3" />
+                <span>Worlds</span>
+              </button>
+              <button
                 onClick={() => setActiveTab('planetary')}
                 className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
                   activeTab === 'planetary' ? 'bg-cyan-500 text-slate-950 font-bold' : 'text-slate-300 hover:text-white'
                 }`}
               >
                 Planetary Mesh
+              </button>
+              <button
+                onClick={() => setActiveTab('medals')}
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1 ${
+                  activeTab === 'medals' ? 'bg-amber-400 text-slate-950 font-bold' : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <Medal className="w-3 h-3" />
+                <span>Medals</span>
               </button>
               <button
                 onClick={() => setActiveTab('leaderboard')}

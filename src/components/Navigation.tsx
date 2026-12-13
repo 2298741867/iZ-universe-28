@@ -1,12 +1,18 @@
 import React from 'react';
-import { Rocket, Globe, Shield, Activity, Download, Volume2, VolumeX, HardDrive, Trophy } from 'lucide-react';
+import { Rocket, Globe, Shield, Activity, Download, Volume2, VolumeX, HardDrive, Trophy, Medal, Compass } from 'lucide-react';
+
+export type AppTab = 'flight' | 'worlds' | 'planetary' | 'telemetry' | 'medals' | 'leaderboard' | 'drive' | 'export';
 
 interface NavigationProps {
-  activeTab: 'flight' | 'planetary' | 'telemetry' | 'leaderboard' | 'drive' | 'export';
-  setActiveTab: (tab: 'flight' | 'planetary' | 'telemetry' | 'leaderboard' | 'drive' | 'export') => void;
+  activeTab: AppTab;
+  setActiveTab: (tab: AppTab) => void;
   audioEnabled: boolean;
   onToggleAudio: () => void;
   onTriggerFlight: () => void;
+  unlockedMedalCount?: number;
+  totalMedalCount?: number;
+  worldsUnlocked?: boolean;
+  highestSectorCleared?: number;
 }
 
 export const Navigation: React.FC<NavigationProps> = ({
@@ -14,10 +20,13 @@ export const Navigation: React.FC<NavigationProps> = ({
   setActiveTab,
   audioEnabled,
   onToggleAudio,
-  onTriggerFlight
+  onTriggerFlight,
+  unlockedMedalCount = 0,
+  totalMedalCount = 12,
+  worldsUnlocked = false
 }) => {
   return (
-    <header className="flex items-center justify-between gap-8 px-6 py-3.5 border-b border-slate-800 bg-slate-950/80 backdrop-blur-md sticky top-0 z-50">
+    <header className="flex items-center justify-between gap-4 px-5 py-3.5 border-b border-slate-800 bg-slate-950/85 backdrop-blur-md sticky top-0 z-50">
       {/* Zone 1: Single text element wordmark in display face */}
       <div className="flex items-center gap-3 shrink-0">
         <a
@@ -33,12 +42,12 @@ export const Navigation: React.FC<NavigationProps> = ({
         </a>
       </div>
 
-      {/* Zone 2: 4-5 clean single-line text navigation links */}
-      <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-400">
+      {/* Zone 2: Clean single-line text navigation links */}
+      <nav className="hidden lg:flex items-center gap-5 text-xs xl:text-sm font-medium text-slate-400">
         <button
           onClick={() => setActiveTab('flight')}
-          className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
-            activeTab === 'flight' ? 'text-cyan-400' : ''
+          className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer ${
+            activeTab === 'flight' ? 'text-cyan-400 font-semibold' : ''
           }`}
         >
           <Rocket className="w-4 h-4" />
@@ -46,9 +55,19 @@ export const Navigation: React.FC<NavigationProps> = ({
         </button>
 
         <button
+          onClick={() => setActiveTab('worlds')}
+          className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer ${
+            activeTab === 'worlds' ? 'text-emerald-400 font-semibold' : ''
+          }`}
+        >
+          <Compass className={`w-4 h-4 ${worldsUnlocked ? 'text-emerald-400' : 'text-slate-500'}`} />
+          <span>World Map</span>
+        </button>
+
+        <button
           onClick={() => setActiveTab('planetary')}
-          className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
-            activeTab === 'planetary' ? 'text-cyan-400' : ''
+          className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer ${
+            activeTab === 'planetary' ? 'text-cyan-400 font-semibold' : ''
           }`}
         >
           <Globe className="w-4 h-4" />
@@ -57,17 +76,30 @@ export const Navigation: React.FC<NavigationProps> = ({
 
         <button
           onClick={() => setActiveTab('telemetry')}
-          className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
-            activeTab === 'telemetry' ? 'text-cyan-400' : ''
+          className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer ${
+            activeTab === 'telemetry' ? 'text-cyan-400 font-semibold' : ''
           }`}
         >
           <Activity className="w-4 h-4" />
-          <span>Multi-Cloud Health</span>
+          <span>Telemetry</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('medals')}
+          className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer ${
+            activeTab === 'medals' ? 'text-amber-300 font-semibold' : ''
+          }`}
+        >
+          <Medal className="w-4 h-4 text-amber-400" />
+          <span>Medals</span>
+          <span className="font-mono-num text-[11px] text-amber-300/90">
+            {unlockedMedalCount}/{totalMedalCount}
+          </span>
         </button>
 
         <button
           onClick={() => setActiveTab('leaderboard')}
-          className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+          className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer ${
             activeTab === 'leaderboard' ? 'text-amber-400 font-semibold' : ''
           }`}
         >
@@ -77,23 +109,22 @@ export const Navigation: React.FC<NavigationProps> = ({
 
         <button
           onClick={() => setActiveTab('drive')}
-          className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+          className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer ${
             activeTab === 'drive' ? 'text-cyan-400 font-semibold' : ''
           }`}
         >
           <HardDrive className="w-4 h-4 text-cyan-400" />
           <span>Google Drive</span>
-          <span className="px-1.5 py-0.2 rounded text-[10px] bg-cyan-950 text-cyan-300 border border-cyan-800">App</span>
         </button>
 
         <button
           onClick={() => setActiveTab('export')}
-          className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
-            activeTab === 'export' ? 'text-cyan-400' : ''
+          className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer ${
+            activeTab === 'export' ? 'text-cyan-400 font-semibold' : ''
           }`}
         >
           <Download className="w-4 h-4" />
-          <span>Standalone Game HTML</span>
+          <span>Export HTML</span>
         </button>
       </nav>
 

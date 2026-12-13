@@ -20,7 +20,7 @@
         },
         "score": {
           "type": "integer",
-          "description": "Total gravity wells evaded or disintegrated during the flight."
+          "description": "Total flight score earned during the run."
         },
         "distance": {
           "type": "number",
@@ -60,6 +60,90 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PilotAchievementProfile": {
+      "title": "PilotAchievementProfile",
+      "description": "Cumulative career flight statistics and unlocked achievement medal IDs for an authenticated pilot.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Authentication UID of the pilot owning this achievement profile.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "totalScore": {
+          "type": "integer",
+          "description": "Cumulative flight score earned across all runs."
+        },
+        "bestRunScore": {
+          "type": "integer",
+          "description": "Highest flight score achieved in a single run."
+        },
+        "totalNearMisses": {
+          "type": "integer",
+          "description": "Cumulative near-miss maneuvers performed across all runs."
+        },
+        "bestRunNearMisses": {
+          "type": "integer",
+          "description": "Most near-miss maneuvers achieved in a single run."
+        },
+        "totalCoresDestroyed": {
+          "type": "integer",
+          "description": "Cumulative planetary cores and gravity wells destroyed."
+        },
+        "bestRunCoresDestroyed": {
+          "type": "integer",
+          "description": "Most planetary cores destroyed in a single run."
+        },
+        "totalDistance": {
+          "type": "number",
+          "description": "Cumulative astronomical units (AU) flown."
+        },
+        "totalShieldRepels": {
+          "type": "integer",
+          "description": "Cumulative gravity wells repelled by the antigravity shield."
+        },
+        "highestDifficultyTier": {
+          "type": "integer",
+          "description": "Highest gravitational surge difficulty tier survived."
+        },
+        "totalFlights": {
+          "type": "integer",
+          "description": "Total completed or active flight missions logged."
+        },
+        "unlockedIds": {
+          "type": "array",
+          "description": "Bounded list of unlocked achievement medal identifiers."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the achievement profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the achievement profile was last updated."
+        }
+      },
+      "required": [
+        "userId",
+        "totalScore",
+        "bestRunScore",
+        "totalNearMisses",
+        "bestRunNearMisses",
+        "totalCoresDestroyed",
+        "bestRunCoresDestroyed",
+        "totalDistance",
+        "totalShieldRepels",
+        "highestDifficultyTier",
+        "totalFlights",
+        "unlockedIds",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -68,6 +152,12 @@
         "$ref": "#/entities/LeaderboardEntry"
       },
       "description": "Public leaderboard records containing pilot performance metrics (score, distance, nearMisses, difficultyTier) with no PII."
+    },
+    "/pilot_achievements/{userId}": {
+      "schema": {
+        "$ref": "#/entities/PilotAchievementProfile"
+      },
+      "description": "Private owner-only career flight stats and unlocked achievement medal IDs keyed by authenticated user UID."
     }
   }
 }

@@ -1,30 +1,38 @@
-# Antigravity Leaderboard Firestore Security Specification
+# Antigravity Leaderboard & Pilot Achievements Firestore Security Specification
 
 ## 1. Data Invariants
-1. **Identity Integrity**: Every document in `/leaderboard/{entryId}` MUST have `userId == request.auth.uid`. Pilots cannot submit or delete entries on behalf of other users.
-2. **Verified Authentication**: Only authenticated users with verified emails (`request.auth.token.email_verified == true`) can create or delete leaderboard records.
-3. **Strict Schema & No Shadow Fields**: Documents MUST contain exact required keys `['userId', 'pilotName', 'score', 'distance', 'nearMisses', 'difficultyTier', 'isPublic', 'createdAt', 'updatedAt']` and no additional fields.
-4. **Numeric & String Bounds**:
-   - `pilotName`: 1–40 characters.
-   - `score`: integer in `[0, 1000000]`.
-   - `distance`: number in `[0, 1000000]`.
-   - `nearMisses`: integer in `[0, 100000]`.
-   - `difficultyTier`: integer in `[1, 1000]`.
-5. **PII Isolation**: No email addresses, phone numbers, or sensitive user PII are ever stored in `/leaderboard/{entryId}`.
+
+### Collection 1: `/leaderboard/{entryId}`
+1. **Identity Integrity**: Every document MUST have `userId == request.auth.uid`.
+2. **Verified Authentication**: Only authenticated users with verified emails (`request.auth.token.email_verified == true`) can create, update, or delete records.
+3. **Strict Schema & No Shadow Fields**: Exact keys `['userId', 'pilotName', 'score', 'distance', 'nearMisses', 'difficultyTier', 'isPublic', 'createdAt', 'updatedAt']`.
+4. **Numeric & String Bounds**: `pilotName` (1–40 chars), `score` (`[0, 1000000]`), `distance` (`[0, 1000000]`), `nearMisses` (`[0, 100000]`), `difficultyTier` (`[1, 1000]`).
+5. **PII Isolation**: No email, phone, or sensitive PII.
 6. **Temporal Integrity**: `createdAt` and `updatedAt` MUST equal `request.time`.
-7. **Immutable Scores & Safe Updates**: Once submitted, flight metrics (`score`, `distance`, `nearMisses`, `difficultyTier`, `userId`, `createdAt`) cannot be altered; only `pilotName` and `updatedAt` may be updated by the owning pilot.
-8. **Query Enforcement**: `list` queries MUST enforce `resource.data.isPublic == true` and `request.query.limit <= 50`.
+7. **Immutable Metrics**: Only `pilotName` and `updatedAt` may change on update.
+8. **Query Enforcement**: `list` requires `resource.data.score >= 0 || isOwner(resource.data.userId)` and `request.query.limit <= 50`.
+
+### Collection 2: `/pilot_achievements/{userId}`
+1. **Strict Ownership**: Document ID `{userId}` MUST equal `incoming().userId` and `request.auth.uid`. Pilots can ONLY read and write their own achievement profile. No public `list` scraping (`allow list: if false`).
+2. **Verified Authentication**: Writes (`create`, `update`, `delete`) require `isEmailVerified()`.
+3. **Strict Schema & No Shadow Fields**: Exact required/allowed keys:
+   `['userId', 'totalScore', 'bestRunScore', 'totalNearMisses', 'bestRunNearMisses', 'totalCoresDestroyed', 'bestRunCoresDestroyed', 'totalDistance', 'totalShieldRepels', 'highestDifficultyTier', 'totalFlights', 'unlockedIds', 'createdAt', 'updatedAt']`.
+4. **Array & Numeric Bounds**:
+   - `unlockedIds` is a `list` with `.size() <= 24`, and when non-empty `unlockedIds[0] is string && unlockedIds[0].size() <= 64`.
+   - Cumulative counters bounded (`totalScore` `[0, 100000000]`, `bestRunScore` `[0, 1000000]`, `totalNearMisses` `[0, 1000000]`, `bestRunNearMisses` `[0, 100000]`, `totalCoresDestroyed` `[0, 1000000]`, `bestRunCoresDestroyed` `[0, 100000]`, `totalDistance` `[0, 10000000]`, `totalShieldRepels` `[0, 1000000]`, `highestDifficultyTier` `[1, 1000]`, `totalFlights` `[0, 1000000]`).
+5. **PII Isolation**: Zero PII stored in achievement profiles.
+6. **Temporal & Immutable Field Integrity**: `createdAt == request.time` on create; `userId` and `createdAt` immutable on update; `updatedAt == request.time`.
 
 ## 2. The "Dirty Dozen" Attack Payloads (Expected: PERMISSION_DENIED)
-1. **Unauthenticated Write**: `create` to `/leaderboard/run_1` when `request.auth == null`.
+1. **Unauthenticated Write**: `create` to `/leaderboard/run_1` or `/pilot_achievements/u1` when `request.auth == null`.
 2. **Unverified Email Write**: `create` when `request.auth.token.email_verified == false`.
-3. **Identity Spoofing**: `create` with `userId: "other_user_uid"` != `request.auth.uid`.
-4. **Shadow / Ghost Field Injection**: `create` containing extra field `isAdmin: true` or `verified: true`.
-5. **ID Poisoning**: `create` at `/leaderboard/invalid$id*with#junk` or 200-char ID failing `isValidId(entryId)`.
-6. **Resource Exhaustion (1MB String)**: `create` with `pilotName` exceeding 40 characters.
-7. **Negative / Infinite Score Forgery**: `create` with `score: -10` or `score: 999999999`.
-8. **Invalid Distance Type**: `create` with `distance: "100AU"` (string instead of number).
-9. **Client-Forged Timestamp**: `create` with `createdAt` set to a past/future timestamp instead of `request.time`.
-10. **Unauthorized Score Tampering (Update)**: Owner attempts `update` changing `score` or `distance` or `nearMisses`.
-11. **Unauthorized Delete**: User A attempts to `delete` User B's `/leaderboard/run_b`.
-12. **Unbounded Query Scraping**: `list` query without `where('isPublic', '==', true)` or with `.limit(500)`.
+3. **Identity Spoofing**: `create` at `/pilot_achievements/userB` while signed in as `userA`, or `userId: "userB"`.
+4. **Shadow / Ghost Field Injection**: `create` or `update` containing extra field `isAdmin: true` or `grantAllMedals: true`.
+5. **ID Poisoning**: `create` with invalid chars (`$`, `*`, `/`) or >128 chars failing `isValidId()`.
+6. **Resource Exhaustion**: `pilotName` > 40 chars or `unlockedIds` array > 24 items.
+7. **Negative / Overflow Metric Forgery**: `totalCoresDestroyed: -5` or `score: 999999999`.
+8. **Invalid Field Type**: `unlockedIds: [12345]` or `distance: "100AU"`.
+9. **Client-Forged Timestamp**: `create` with `createdAt` or `updatedAt` != `request.time`.
+10. **Immutable Field Tampering (Update)**: Attempt `update` modifying `userId` or `createdAt` on `/pilot_achievements/{userId}` or `score` on `/leaderboard/{entryId}`.
+11. **Cross-User Achievement Read/Delete**: User A attempts `get` or `delete` on `/pilot_achievements/userB`.
+12. **Unbounded Query Scraping**: `list` on `/pilot_achievements` (denied outright) or `list` on `/leaderboard` with `.limit(500)`.

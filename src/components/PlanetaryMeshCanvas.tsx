@@ -353,9 +353,10 @@ export const PlanetaryMeshCanvas: React.FC<PlanetaryMeshCanvasProps> = ({
     window.addEventListener('mousemove', onPointerMove);
     window.addEventListener('mouseup', onPointerUp);
 
-    const clock = new THREE.Clock();
+    const timer = new THREE.Timer();
+    timer.connect(document);
 
-    const afterDraw = (cb: () => void) => {
+    const afterDraw = (cb: (timestamp?: number) => void) => {
       if (disposed || renderer.getContext().isContextLost()) return;
       const gl = renderer.getContext() as WebGL2RenderingContext;
       if (gl && typeof gl.fenceSync === 'function') {
@@ -371,19 +372,20 @@ export const PlanetaryMeshCanvas: React.FC<PlanetaryMeshCanvasProps> = ({
             frameId = window.setTimeout(poll, 5);
           } else {
             if (sync) gl.deleteSync(sync);
-            frameId = window.setTimeout(cb, 80);
+            frameId = window.setTimeout(() => cb(performance.now()), 80);
           }
         };
         frameId = window.setTimeout(poll, 5);
       } else {
-        frameId = window.setTimeout(cb, 80);
+        frameId = window.setTimeout(() => cb(performance.now()), 80);
       }
     };
 
-    const tick = () => {
+    const tick = (timestamp?: number) => {
       if (disposed || renderer.getContext().isContextLost()) return;
-      const delta = Math.min(clock.getDelta(), 0.08);
-      const time = clock.getElapsedTime();
+      timer.update(timestamp);
+      const delta = Math.min(timer.getDelta(), 0.08);
+      const time = timer.getElapsed();
 
       if (!isDragging) {
         targetRotY += delta * 0.1;
@@ -419,6 +421,7 @@ export const PlanetaryMeshCanvas: React.FC<PlanetaryMeshCanvasProps> = ({
 
     return () => {
       disposed = true;
+      timer.dispose();
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost, false);

@@ -82,6 +82,87 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    // PilotAchievementProfile Validation Blueprint
+    function isValidUnlockedIds(ids) {
+      return ids is list &&
+        ids.size() <= 24 &&
+        (ids.size() == 0 || (ids[0] is string && ids[0].size() >= 1 && ids[0].size() <= 64));
+    }
+
+    function isValidPilotAchievementProfile(data) {
+      return data is map &&
+        data.keys().hasAll([
+          'userId',
+          'totalScore',
+          'bestRunScore',
+          'totalNearMisses',
+          'bestRunNearMisses',
+          'totalCoresDestroyed',
+          'bestRunCoresDestroyed',
+          'totalDistance',
+          'totalShieldRepels',
+          'highestDifficultyTier',
+          'totalFlights',
+          'unlockedIds',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId',
+          'totalScore',
+          'bestRunScore',
+          'totalNearMisses',
+          'bestRunNearMisses',
+          'totalCoresDestroyed',
+          'bestRunCoresDestroyed',
+          'totalDistance',
+          'totalShieldRepels',
+          'highestDifficultyTier',
+          'totalFlights',
+          'unlockedIds',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.userId is string &&
+        data.userId.size() >= 1 &&
+        data.userId.size() <= 128 &&
+        data.userId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.userId == request.auth.uid &&
+        data.totalScore is int &&
+        data.totalScore >= 0 &&
+        data.totalScore <= 100000000 &&
+        data.bestRunScore is int &&
+        data.bestRunScore >= 0 &&
+        data.bestRunScore <= 1000000 &&
+        data.totalNearMisses is int &&
+        data.totalNearMisses >= 0 &&
+        data.totalNearMisses <= 1000000 &&
+        data.bestRunNearMisses is int &&
+        data.bestRunNearMisses >= 0 &&
+        data.bestRunNearMisses <= 100000 &&
+        data.totalCoresDestroyed is int &&
+        data.totalCoresDestroyed >= 0 &&
+        data.totalCoresDestroyed <= 1000000 &&
+        data.bestRunCoresDestroyed is int &&
+        data.bestRunCoresDestroyed >= 0 &&
+        data.bestRunCoresDestroyed <= 100000 &&
+        data.totalDistance is number &&
+        data.totalDistance >= 0 &&
+        data.totalDistance <= 10000000 &&
+        data.totalShieldRepels is int &&
+        data.totalShieldRepels >= 0 &&
+        data.totalShieldRepels <= 1000000 &&
+        data.highestDifficultyTier is int &&
+        data.highestDifficultyTier >= 1 &&
+        data.highestDifficultyTier <= 1000 &&
+        data.totalFlights is int &&
+        data.totalFlights >= 0 &&
+        data.totalFlights <= 1000000 &&
+        isValidUnlockedIds(data.unlockedIds) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     match /leaderboard/{entryId} {
       // Single doc read checks isValidId and resource.data
       allow get: if isValidId(entryId) && (
@@ -123,6 +204,48 @@ service cloud.firestore {
       allow delete: if isEmailVerified() &&
         isValidId(entryId) &&
         isOwner(existing().userId);
+    }
+
+    match /pilot_achievements/{userId} {
+      // Owner-only single document read; list scraping forbidden
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      // Create: Authenticated verified owner creating their own profile with server timestamps
+      allow create: if isEmailVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidPilotAchievementProfile(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      // Update: Owner syncing progression & newly unlocked medal IDs with immutable userId & createdAt
+      allow update: if isEmailVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidPilotAchievementProfile(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'totalScore',
+          'bestRunScore',
+          'totalNearMisses',
+          'bestRunNearMisses',
+          'totalCoresDestroyed',
+          'bestRunCoresDestroyed',
+          'totalDistance',
+          'totalShieldRepels',
+          'highestDifficultyTier',
+          'totalFlights',
+          'unlockedIds',
+          'updatedAt'
+        ]);
+
+      // Delete: Authenticated verified owner only
+      allow delete: if isEmailVerified() &&
+        isValidId(userId) &&
+        isOwner(userId);
     }
   }
 }
