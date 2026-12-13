@@ -144,6 +144,71 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PilotEntitlement": {
+      "title": "PilotEntitlement",
+      "description": "Verified unlock entitlement for the $1.99 Vanguard Tactical Expansion Pack (Extra Sectors 4-8 & Heat-Seeking Missiles).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Authentication UID of the pilot owning this expansion entitlement.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "packId": {
+          "type": "string",
+          "description": "Expansion pack identifier.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "priceCents": {
+          "type": "integer",
+          "description": "Price in USD cents (199 = $1.99)."
+        },
+        "billingMode": {
+          "type": "string",
+          "description": "Checkout channel used to grant entitlement.",
+          "enum": ["stripe", "sandbox_preview"]
+        },
+        "receiptId": {
+          "type": "string",
+          "description": "Server-issued Stripe session ID or sandbox preview receipt ID.",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "extraLevelsUnlocked": {
+          "type": "boolean",
+          "description": "Whether Extra Orbital Sectors 4-8 are unlocked."
+        },
+        "heatSeekingMissilesUnlocked": {
+          "type": "boolean",
+          "description": "Whether Twin Heat-Seeking Missiles are unlocked."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when entitlement was recorded."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when entitlement was last updated."
+        }
+      },
+      "required": [
+        "userId",
+        "packId",
+        "priceCents",
+        "billingMode",
+        "receiptId",
+        "extraLevelsUnlocked",
+        "heatSeekingMissilesUnlocked",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -158,6 +223,12 @@
         "$ref": "#/entities/PilotAchievementProfile"
       },
       "description": "Private owner-only career flight stats and unlocked achievement medal IDs keyed by authenticated user UID."
+    },
+    "/pilot_entitlements/{userId}": {
+      "schema": {
+        "$ref": "#/entities/PilotEntitlement"
+      },
+      "description": "Private owner-only $1.99 Vanguard Tactical Expansion entitlement record keyed by authenticated user UID."
     }
   }
 }

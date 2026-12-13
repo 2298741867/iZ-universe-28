@@ -34,7 +34,11 @@ import {
   Volume2,
   Medal,
   Globe,
+  Flame,
+  Lock,
+  Crosshair,
 } from 'lucide-react';
+import { CAMPAIGN_SECTORS, getSectorDefinition } from '../services/expansion';
 
 interface AntigravityRunSnapshot {
   score: number;
@@ -46,10 +50,10 @@ interface AntigravityRunSnapshot {
 }
 
 function getSectorTargets(level: number) {
-  const safeLevel = Math.max(1, level);
+  const def = getSectorDefinition(level);
   return {
-    coresTarget: 4 + (safeLevel - 1) * 3,
-    distanceTarget: Number((4.0 + (safeLevel - 1) * 2.5).toFixed(1)),
+    coresTarget: def.coresTarget,
+    distanceTarget: def.distanceTarget,
   };
 }
 
@@ -68,6 +72,8 @@ interface AntigravityGameCanvasProps {
   onOpenWorldExpeditions?: () => void;
   worldsUnlocked?: boolean;
   sectorLevel?: number;
+  expansionUnlocked?: boolean;
+  onOpenExpansionStore?: () => void;
   isFullscreen?: boolean;
   onOpenCopilot?: () => void;
   onSaveToDrive?: () => void;
@@ -124,6 +130,13 @@ interface WellObject {
   rotationSpeed: number;
 }
 
+interface MissileObject {
+  group: THREE.Group;
+  velocity: THREE.Vector3;
+  targetId: string | null;
+  life: number;
+}
+
 export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
   onScoreUpdate,
   onRunStart,
@@ -132,6 +145,8 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
   onOpenWorldExpeditions,
   worldsUnlocked = false,
   sectorLevel: propSectorLevel = 1,
+  expansionUnlocked = false,
+  onOpenExpansionStore,
   isFullscreen = false,
   onOpenCopilot,
   onSaveToDrive,
@@ -152,6 +167,8 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
   const [distance, setDistance] = useState(0);
   const [nearMisses, setNearMisses] = useState(0);
   const [coresDestroyed, setCoresDestroyed] = useState(0);
+  const [missileAmmo, setMissileAmmo] = useState(4);
+  const [missileLocked, setMissileLocked] = useState(false);
   const [shieldEnergy, setShieldEnergy] = useState(1.0);
   const [shieldActive, setShieldActive] = useState(false);
   const [shieldDepleted, setShieldDepleted] = useState(false);
@@ -219,10 +236,14 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
     steerLeftDone: false,
     steerRightDone: false,
     shieldHoldTime: 0,
+    missileAmmo: 4,
+    missileRegenTimer: 0,
+    lockedWellId: null as string | null,
   });
 
   const shipTargetRef = useRef(new THREE.Vector3(0, 0, 3));
   const fireLaserRef = useRef<() => void>(() => {});
+  const fireMissilesRef = useRef<() => void>(() => {});
   const triggerRestartRef = useRef<(isTut?: boolean, nextSector?: number) => void>(() => {});
   const onScoreUpdateRef = useRef(onScoreUpdate);
   onScoreUpdateRef.current = onScoreUpdate;
@@ -234,6 +255,19 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
   onSectorClearedRef.current = onSectorCleared;
   const sectorPropRef = useRef(propSectorLevel);
   sectorPropRef.current = propSectorLevel;
+  const expansionUnlockedRef = useRef(expansionUnlocked);
+  expansionUnlockedRef.current = expansionUnlocked;
+  const onOpenExpansionStoreRef = useRef(onOpenExpansionStore);
+  onOpenExpansionStoreRef.current = onOpenExpansionStore;
+
+  useEffect(() => {
+    if (!stateRef.current.running) {
+      const clampedSector =
+        propSectorLevel >= 4 && !expansionUnlocked ? 3 : Math.max(1, propSectorLevel);
+      stateRef.current.sectorLevel = clampedSector;
+      setActiveSector(clampedSector);
+    }
+  }, [propSectorLevel, expansionUnlocked]);
 
   const activateShield = useCallback((active: boolean) => {
     const s = stateRef.current;
@@ -289,6 +323,8 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
     const executeAction = (action: VoiceActionType) => {
       if (action === 'FIRE_LASERS') {
         fireLaserRef.current();
+      } else if (action === 'FIRE_MISSILES') {
+        fireMissilesRef.current();
       } else if (action === 'ACTIVATE_SHIELD') {
         activateShield(true);
       } else if (action === 'DEACTIVATE_SHIELD') {
@@ -634,6 +670,7 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
     // Physics & Combat Arrays
     const gravVelocity = new THREE.Vector3(0, 0, 0);
     const activeLasers: LaserBolt[] = [];
+    const activeMissiles: MissileObject[] = [];
     const activeExplosions: ExplosionDebris[] = [];
     const gravityWells: WellObject[] = [];
 
@@ -643,6 +680,46 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
       color: 0x38bdf8,
       blending: THREE.AdditiveBlending,
     });
+
+    const missileBodyGeom = new THREE.ConeGeometry(0.16, 0.85, 8);
+    missileBodyGeom.rotateX(Math.PI / 2);
+    const missileBodyMat = new THREE.MeshStandardMaterial({
+      color: 0xfbbf24,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 0.9,
+      metalness: 0.75,
+      roughness: 0.25,
+    });
+    const missileGlowGeom = new THREE.SphereGeometry(0.14, 8, 8);
+    const missileGlowMat = new THREE.MeshBasicMaterial({
+      color: 0xff6b00,
+      blending: THREE.AdditiveBlending,
+    });
+
+    const lockReticleGeom = new THREE.RingGeometry(1.45, 1.72, 24);
+    lockReticleGeom.rotateX(-Math.PI / 2);
+    const lockReticleMat = new THREE.MeshBasicMaterial({
+      color: 0xf59e0b,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.88,
+      blending: THREE.AdditiveBlending,
+    });
+    const lockReticleMesh = new THREE.Mesh(lockReticleGeom, lockReticleMat);
+    lockReticleMesh.visible = false;
+    scene.add(lockReticleMesh);
+
+    const findBestSeekerTarget = (preferIndex = 0): WellObject | null => {
+      const ahead = gravityWells
+        .filter((w) => w.group.position.z < shipGroup.position.z + 2.5)
+        .sort(
+          (a, b) =>
+            a.group.position.distanceToSquared(shipGroup.position) -
+            b.group.position.distanceToSquared(shipGroup.position)
+        );
+      if (ahead.length === 0) return null;
+      return ahead[preferIndex] ?? ahead[0] ?? null;
+    };
 
     const fireLasers = () => {
       if (!stateRef.current.running) return;
@@ -668,6 +745,45 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
       }
     };
     fireLaserRef.current = fireLasers;
+
+    const fireMissiles = () => {
+      const s = stateRef.current;
+      if (!s.running) return;
+      if (!expansionUnlockedRef.current) {
+        onOpenExpansionStoreRef.current?.();
+        return;
+      }
+      if (s.missileAmmo <= 0) return;
+
+      s.missileAmmo -= 1;
+      setMissileAmmo(s.missileAmmo);
+      audioSynth.playMissileLaunch();
+      setEdgeFlash('laser');
+      window.setTimeout(() => setEdgeFlash(null), 120);
+
+      const targets = [findBestSeekerTarget(0), findBestSeekerTarget(1)];
+      [-1.25, 1.25].forEach((xOffset, idx) => {
+        const mGroup = new THREE.Group();
+        const body = new THREE.Mesh(missileBodyGeom, missileBodyMat);
+        const glow = new THREE.Mesh(missileGlowGeom, missileGlowMat);
+        glow.position.z = -0.45;
+        mGroup.add(body);
+        mGroup.add(glow);
+        mGroup.position.set(
+          shipGroup.position.x + xOffset,
+          shipGroup.position.y + 0.15,
+          shipGroup.position.z - 0.6
+        );
+        scene.add(mGroup);
+        activeMissiles.push({
+          group: mGroup,
+          velocity: new THREE.Vector3(xOffset * 3.8, 0.3, -24.0),
+          targetId: targets[idx]?.id ?? null,
+          life: 0,
+        });
+      });
+    };
+    fireMissilesRef.current = fireMissiles;
 
     function createExplosion(pos: THREE.Vector3, colorHex: number = 0x38bdf8) {
       const pCount = 60;
@@ -911,7 +1027,12 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
       if (stateRef.current.running) handlePointerMove(e.clientX, e.clientY);
     };
     const onMouseDown = (e: MouseEvent) => {
-      if (stateRef.current.running && e.button === 0) fireLasers();
+      if (!stateRef.current.running) return;
+      if (e.button === 0) fireLasers();
+      else if (e.button === 2) fireMissiles();
+    };
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
     };
     const onTouchMove = (e: TouchEvent) => {
       if (stateRef.current.running && e.touches.length > 0) {
@@ -928,6 +1049,9 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
       if (e.code === 'KeyF' || e.code === 'KeyZ') {
         fireLasers();
       }
+      if (e.code === 'KeyH' && !e.repeat) {
+        fireMissiles();
+      }
       if (e.code === 'KeyV' && !e.repeat) {
         handleToggleVoice();
       }
@@ -941,6 +1065,7 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
       }
     };
 
+    mount.addEventListener('contextmenu', onContextMenu);
     window.addEventListener('mousemove', onMouseMove);
     window.addEventListener('mousedown', onMouseDown);
     window.addEventListener('touchmove', onTouchMove, { passive: false });
@@ -948,17 +1073,27 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
     window.addEventListener('keyup', onKeyUp);
 
     const restart = (isTut: boolean = false, nextSector?: number) => {
+      const requestedSector = Math.max(1, nextSector ?? sectorPropRef.current ?? 1);
+      if (!isTut && requestedSector >= 4 && !expansionUnlockedRef.current) {
+        onOpenExpansionStoreRef.current?.();
+        return;
+      }
+
       for (const well of gravityWells) scene.remove(well.group);
       gravityWells.length = 0;
       for (const laser of activeLasers) scene.remove(laser.mesh);
       activeLasers.length = 0;
+      for (const missile of activeMissiles) scene.remove(missile.group);
+      activeMissiles.length = 0;
       for (const exp of activeExplosions) scene.remove(exp.points);
       activeExplosions.length = 0;
+      lockReticleMesh.visible = false;
 
       onRunStartRef.current?.();
 
-      const chosenSector = Math.max(1, nextSector ?? sectorPropRef.current ?? 1);
-      const speedScale = 1 + Math.min(0.6, (chosenSector - 1) * 0.08);
+      const chosenSector = requestedSector;
+      const sectorDef = getSectorDefinition(chosenSector);
+      const speedScale = 1 + Math.min(0.65, (chosenSector - 1) * 0.08);
 
       stateRef.current = {
         running: true,
@@ -984,7 +1119,7 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
         scrollSpeed: isTut ? 10.0 : 14.0 * speedScale,
         gravityG: isTut ? 20.0 : 32.0 * (1 + (chosenSector - 1) * 0.05),
         spawnTimer: 0,
-        spawnInterval: Math.max(1.25, 2.2 - (chosenSector - 1) * 0.12),
+        spawnInterval: Math.max(1.2, 2.2 - (chosenSector - 1) * 0.12),
         lastSurgeTime: 0,
         highScore: stateRef.current.highScore,
         cameraShake: 0,
@@ -995,6 +1130,9 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
         steerLeftDone: false,
         steerRightDone: false,
         shieldHoldTime: 0,
+        missileAmmo: 4,
+        missileRegenTimer: 0,
+        lockedWellId: null,
       };
 
       shipGroup.position.set(0, 0, 3);
@@ -1013,11 +1151,21 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
       setDistance(0);
       setNearMisses(0);
       setCoresDestroyed(0);
+      setMissileAmmo(4);
+      setMissileLocked(false);
       setShieldEnergy(1.0);
       setShieldActive(false);
       setShieldDepleted(false);
       setShieldHardened(true);
       setEdgeFlash(null);
+
+      if (!isTut) {
+        const launchMsg = `SECTOR ${chosenSector}: ${sectorDef.codeName.toUpperCase()}`;
+        setBannerText(launchMsg);
+        window.setTimeout(() => {
+          setBannerText((prev) => (prev === launchMsg ? null : prev));
+        }, 2600);
+      }
 
       audioSynth.init();
       if (isTut) audioSynth.playStepChime();
@@ -1294,6 +1442,99 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
         if (hit || laser.life > 1.2 || laser.mesh.position.z < -65) {
           scene.remove(laser.mesh);
           activeLasers.splice(i, 1);
+        }
+      }
+
+      // 5b. Heat-Seeking Missile Guidance, Lock Reticle & Salvo Recharge
+      if (expansionUnlockedRef.current) {
+        if (s.missileAmmo < 4) {
+          s.missileRegenTimer += delta;
+          if (s.missileRegenTimer >= 3.2) {
+            s.missileRegenTimer = 0;
+            s.missileAmmo += 1;
+            setMissileAmmo(s.missileAmmo);
+          }
+        } else {
+          s.missileRegenTimer = 0;
+        }
+
+        const primaryTarget = findBestSeekerTarget(0);
+        if (primaryTarget) {
+          lockReticleMesh.visible = true;
+          lockReticleMesh.position.lerp(primaryTarget.group.position, 1 - Math.exp(-16 * delta));
+          lockReticleMesh.rotation.z -= delta * 2.8;
+          const pulseScale = 1 + Math.sin(elapsed * 9) * 0.08;
+          lockReticleMesh.scale.set(pulseScale, pulseScale, pulseScale);
+          if (s.lockedWellId !== primaryTarget.id) {
+            s.lockedWellId = primaryTarget.id;
+            setMissileLocked(true);
+            audioSynth.playTargetLock();
+          }
+        } else {
+          lockReticleMesh.visible = false;
+          if (s.lockedWellId !== null) {
+            s.lockedWellId = null;
+            setMissileLocked(false);
+          }
+        }
+      } else {
+        lockReticleMesh.visible = false;
+      }
+
+      for (let i = activeMissiles.length - 1; i >= 0; i--) {
+        const missile = activeMissiles[i];
+        missile.life += delta;
+
+        let targetWell =
+          (missile.targetId && gravityWells.find((w) => w.id === missile.targetId)) ||
+          findBestSeekerTarget(0);
+        if (targetWell) {
+          missile.targetId = targetWell.id;
+          _pullDir.subVectors(targetWell.group.position, missile.group.position).normalize().multiplyScalar(34.0);
+          missile.velocity.lerp(_pullDir, 1 - Math.exp(-9.5 * delta));
+        }
+
+        missile.group.position.addScaledVector(missile.velocity, delta);
+        _vec3.copy(missile.group.position).add(missile.velocity);
+        missile.group.lookAt(_vec3);
+
+        let hit = false;
+        for (let j = gravityWells.length - 1; j >= 0; j--) {
+          const well = gravityWells[j];
+          if (missile.group.position.distanceTo(well.group.position) <= 2.35) {
+            hit = true;
+            well.health -= 3;
+            audioSynth.playPlanetHit();
+            createExplosion(missile.group.position, 0xf59e0b);
+
+            if (well.health <= 0) {
+              audioSynth.playPlanetExplosion();
+              createExplosion(well.group.position, 0xfbbf24);
+              s.score += 150;
+              s.coresDestroyed += 1;
+              s.cameraShake = Math.min(s.cameraShake + 0.45, 0.75);
+
+              if (s.isTutorial && s.tutorialStep === 4) {
+                s.tutorialTargetsDestroyed += 1;
+                s.tutorialProgress = Math.min(100, s.tutorialTargetsDestroyed * 50);
+                setTutorialProgress(s.tutorialProgress);
+                if (s.tutorialTargetsDestroyed >= 2) {
+                  audioSynth.playStepChime();
+                  s.tutorialStep = 5;
+                  setTutorialStep(5);
+                }
+              }
+
+              scene.remove(well.group);
+              gravityWells.splice(j, 1);
+            }
+            break;
+          }
+        }
+
+        if (hit || missile.life > 3.2 || missile.group.position.z < -70) {
+          scene.remove(missile.group);
+          activeMissiles.splice(i, 1);
         }
       }
 
@@ -1594,6 +1835,7 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost, false);
+      mount.removeEventListener('contextmenu', onContextMenu);
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mousedown', onMouseDown);
       window.removeEventListener('touchmove', onTouchMove);
@@ -1603,6 +1845,7 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
 
       for (const well of gravityWells) scene.remove(well.group);
       for (const laser of activeLasers) scene.remove(laser.mesh);
+      for (const missile of activeMissiles) scene.remove(missile.group);
       for (const exp of activeExplosions) scene.remove(exp.points);
 
       scene.traverse((obj) => {
@@ -1626,6 +1869,12 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
       planetTexTutorial.dispose();
       laserGeom.dispose();
       laserMat.dispose();
+      missileBodyGeom.dispose();
+      missileBodyMat.dispose();
+      missileGlowGeom.dispose();
+      missileGlowMat.dispose();
+      lockReticleGeom.dispose();
+      lockReticleMat.dispose();
       shieldParticleGeom.dispose();
       shieldParticleMat.dispose();
       composer?.dispose();
@@ -1646,6 +1895,9 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
   }, []);
 
   const { coresTarget, distanceTarget } = getSectorTargets(activeSector);
+  const currentSectorDef = getSectorDefinition(activeSector);
+  const nextSector = activeSector + 1;
+  const nextSectorRequiresExpansion = nextSector >= 4 && !expansionUnlocked;
   const sectorProgressPct = Math.min(
     100,
     Math.round(Math.max(coresDestroyed / coresTarget, distance / distanceTarget) * 100)
@@ -1736,7 +1988,38 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
           </div>
 
           {/* Right Top Action & Shield Cluster */}
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 flex-wrap justify-end">
+            {expansionUnlocked ? (
+              <button
+                onClick={() => fireMissilesRef.current()}
+                disabled={!isPlaying || missileAmmo <= 0}
+                className={`pointer-events-auto px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer shadow-md whitespace-nowrap ${
+                  missileLocked && missileAmmo > 0
+                    ? 'bg-amber-950/95 border-amber-400 text-amber-200 shadow-amber-500/20'
+                    : 'bg-slate-900/90 border-amber-500/35 text-amber-300 hover:border-amber-400 disabled:opacity-50'
+                }`}
+                title="Launch Heat-Seeking Missiles (H key or Right-Click)"
+              >
+                <Flame className="w-3.5 h-3.5 text-amber-400" />
+                <span>SEEKERS</span>
+                <span className="font-mono-num text-white">{missileAmmo}/4</span>
+                {missileLocked && missileAmmo > 0 && (
+                  <Crosshair className="w-3.5 h-3.5 text-amber-400" />
+                )}
+              </button>
+            ) : (
+              onOpenExpansionStore && (
+                <button
+                  onClick={onOpenExpansionStore}
+                  className="pointer-events-auto px-3 py-1.5 rounded-xl bg-amber-950/90 border border-amber-400/50 text-amber-200 hover:bg-amber-900 hover:text-white text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer shadow-md whitespace-nowrap"
+                  title="Unlock Heat-Seeking Missiles & Extra Sectors 4-8 ($1.99)"
+                >
+                  <Lock className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Seekers · $1.99</span>
+                </button>
+              )
+            )}
+
             {onOpenMedals && (
               <button
                 onClick={onOpenMedals}
@@ -1994,6 +2277,12 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
               Shoot
             </span>
             <span>
+              <strong className="text-amber-300 bg-amber-950/80 px-1.5 py-0.5 rounded border border-amber-500/30">
+                Right Click / H
+              </strong>{' '}
+              Seekers
+            </span>
+            <span>
               <strong className="text-white bg-white/10 px-1.5 py-0.5 rounded border border-white/15">
                 Spacebar
               </strong>{' '}
@@ -2006,22 +2295,34 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
           </div>
 
           {/* Mobile On-Screen Action Buttons */}
-          <div className="flex sm:hidden gap-2.5 pointer-events-auto">
+          <div className="flex sm:hidden gap-2 pointer-events-auto">
             <button
               onClick={handleToggleVoice}
-              className={`w-13 h-13 rounded-full border-2 flex items-center justify-center text-xs font-bold shadow-lg transition-all ${
+              className={`w-12 h-12 rounded-full border-2 flex items-center justify-center text-xs font-bold shadow-lg transition-all ${
                 isVoiceActive
                   ? 'bg-cyan-500 border-cyan-300 text-slate-950 shadow-cyan-500/50 scale-95'
                   : 'bg-slate-900/90 border-slate-700 text-slate-400'
               }`}
               title="Live Voice Comms"
             >
-              <Mic className="w-5 h-5" />
+              <Mic className="w-4 h-4" />
+            </button>
+
+            <button
+              onClick={() => fireMissilesRef.current()}
+              className={`w-12 h-12 rounded-full border-2 font-bold text-[10px] uppercase flex items-center justify-center active:scale-90 transition-all ${
+                expansionUnlocked
+                  ? 'bg-amber-500/90 border-amber-300 text-slate-950 shadow-lg shadow-amber-500/35'
+                  : 'bg-slate-900/95 border-amber-500/50 text-amber-300'
+              }`}
+              title={expansionUnlocked ? 'Launch Seekers' : 'Unlock Seekers ($1.99)'}
+            >
+              {expansionUnlocked ? `SEEK ${missileAmmo}` : '$1.99'}
             </button>
 
             <button
               onClick={() => fireLaserRef.current()}
-              className="w-13 h-13 rounded-full bg-cyan-500/90 border-2 border-cyan-300 text-slate-950 font-bold text-xs uppercase shadow-lg shadow-cyan-500/40 flex items-center justify-center active:scale-90 transition-all"
+              className="w-12 h-12 rounded-full bg-cyan-500/90 border-2 border-cyan-300 text-slate-950 font-bold text-xs uppercase shadow-lg shadow-cyan-500/40 flex items-center justify-center active:scale-90 transition-all"
             >
               FIRE
             </button>
@@ -2131,22 +2432,81 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
 
       {/* Start / Intro Screen */}
       {!isPlaying && !isGameOver && !isLevelComplete && (
-        <div className="absolute inset-0 bg-slate-950/90 z-30 flex items-center justify-center p-6">
-          <div className="max-w-lg w-full bg-slate-900/95 border border-sky-500/30 rounded-2xl p-8 text-center shadow-2xl shadow-sky-500/10">
-            <h2 className="text-3xl font-black font-display tracking-widest text-transparent bg-clip-text bg-gradient-to-r from-sky-400 via-indigo-400 to-purple-400 mb-2 uppercase">
-              Antigravity · Sector {activeSector}
+        <div className="absolute inset-0 bg-slate-950/90 z-30 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="max-w-xl w-full bg-slate-900/95 border border-sky-500/30 rounded-2xl p-6 sm:p-7 text-center shadow-2xl shadow-sky-500/10">
+            <h2 className="text-2xl sm:text-3xl font-black font-display tracking-widest text-transparent bg-clip-text bg-gradient-to-r from-sky-400 via-indigo-400 to-purple-400 mb-1.5 uppercase">
+              Sector {activeSector}: {currentSectorDef.codeName}
             </h2>
-            <p className="text-xs text-slate-300 mb-6 leading-relaxed">
+            <p className="text-xs text-slate-300 mb-4 leading-relaxed">
               Destroy {coresTarget} planetary cores or fly {distanceTarget} AU to clear Sector {activeSector} and unlock Earth Telemetry &amp; Terraform World Expeditions.
             </p>
 
-            <div className="grid grid-cols-2 gap-3 text-left mb-6 text-xs">
+            {/* 8-Sector Campaign Selector (1-3 Free, 4-8 $1.99 Expansion) */}
+            <div className="mb-4 text-left">
+              <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                <span>Select Mission Sector</span>
+                {expansionUnlocked ? (
+                  <span className="text-emerald-400 flex items-center gap-1">
+                    <Flame className="w-3 h-3" />
+                    Seekers &amp; Sectors 4–8 Active
+                  </span>
+                ) : (
+                  <button
+                    onClick={onOpenExpansionStore}
+                    className="text-amber-300 hover:text-amber-200 underline cursor-pointer"
+                  >
+                    Unlock Extra Levels 4–8 + Seekers ($1.99)
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-4 gap-1.5">
+                {CAMPAIGN_SECTORS.map((sec) => {
+                  const locked = sec.isPremium && !expansionUnlocked;
+                  const isSelected = activeSector === sec.sector;
+                  return (
+                    <button
+                      key={sec.sector}
+                      onClick={() => {
+                        if (locked) {
+                          onOpenExpansionStore?.();
+                          return;
+                        }
+                        stateRef.current.sectorLevel = sec.sector;
+                        setActiveSector(sec.sector);
+                      }}
+                      className={`px-2 py-2 rounded-xl border text-left transition-all cursor-pointer ${
+                        isSelected
+                          ? 'bg-cyan-500/15 border-cyan-400 text-white'
+                          : locked
+                            ? 'bg-slate-950/70 border-amber-500/25 text-slate-400 hover:border-amber-400/50'
+                            : 'bg-slate-800/60 border-slate-700/70 text-slate-300 hover:border-slate-500'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-[11px] font-bold">
+                        <span>S-{sec.sector}</span>
+                        {locked ? (
+                          <Lock className="w-3 h-3 text-amber-400" />
+                        ) : sec.isPremium ? (
+                          <Flame className="w-3 h-3 text-amber-400" />
+                        ) : null}
+                      </div>
+                      <div className="text-[10px] text-slate-400 truncate">{sec.codeName}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-left mb-5 text-xs">
               <div className="bg-slate-800/70 border border-slate-700/60 p-3 rounded-xl">
                 <div className="font-bold text-sky-400 mb-1 flex items-center gap-1.5">
                   <Target className="w-3.5 h-3.5" />
-                  <span>Shoot Planets / Wells</span>
+                  <span>Blasters &amp; Seekers</span>
                 </div>
-                <div className="text-slate-400">Left-Click or F key fires dual plasma bolts to disintegrate cores.</div>
+                <div className="text-slate-400">
+                  Left-Click / F fires plasma bolts. {expansionUnlocked ? 'H or Right-Click launches heat-seeking missiles.' : 'Unlock $1.99 pack for twin homing missiles.'}
+                </div>
               </div>
 
               <div className="bg-slate-800/70 border border-slate-700/60 p-3 rounded-xl">
@@ -2236,13 +2596,23 @@ export const AntigravityGameCanvas: React.FC<AntigravityGameCanvasProps> = ({
             )}
 
             <div className="flex gap-3">
-              <button
-                onClick={() => handleStartGame(false, activeSector + 1)}
-                className="flex-1 py-2.5 px-4 rounded-xl font-bold text-xs text-white bg-indigo-600 hover:bg-indigo-500 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <ArrowRight className="w-4 h-4" />
-                <span>ADVANCE TO SECTOR {activeSector + 1}</span>
-              </button>
+              {nextSectorRequiresExpansion && onOpenExpansionStore ? (
+                <button
+                  onClick={onOpenExpansionStore}
+                  className="flex-1 py-2.5 px-4 rounded-xl font-bold text-xs text-slate-950 bg-gradient-to-r from-amber-400 to-orange-500 hover:from-amber-300 hover:to-orange-400 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Lock className="w-4 h-4" />
+                  <span>UNLOCK SECTORS 4–8 ($1.99)</span>
+                </button>
+              ) : (
+                <button
+                  onClick={() => handleStartGame(false, nextSector)}
+                  className="flex-1 py-2.5 px-4 rounded-xl font-bold text-xs text-white bg-indigo-600 hover:bg-indigo-500 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <ArrowRight className="w-4 h-4" />
+                  <span>ADVANCE TO SECTOR {nextSector}</span>
+                </button>
+              )}
 
               {onOpenLeaderboard && (
                 <button

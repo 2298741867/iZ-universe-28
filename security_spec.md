@@ -23,6 +23,12 @@
 5. **PII Isolation**: Zero PII stored in achievement profiles.
 6. **Temporal & Immutable Field Integrity**: `createdAt == request.time` on create; `userId` and `createdAt` immutable on update; `updatedAt == request.time`.
 
+### Collection 3: `/pilot_entitlements/{userId}`
+1. **Strict Ownership & No List Scraping**: Document ID `{userId}` MUST equal `incoming().userId` and `request.auth.uid`. `allow list: if false`.
+2. **Verified Authentication**: Writes require `isEmailVerified()`.
+3. **Strict Schema & Exact Price/Pack Lock**: Exact required/allowed keys `['userId', 'packId', 'priceCents', 'billingMode', 'receiptId', 'extraLevelsUnlocked', 'heatSeekingMissilesUnlocked', 'createdAt', 'updatedAt']` with `packId == 'vanguard_expansion_v1'`, `priceCents == 199`, `billingMode in ['stripe', 'sandbox_preview']`, `receiptId` 4–128 chars matching `^[a-zA-Z0-9_\-]+$`.
+4. **Immutable Entitlement Records**: `allow update: if false;` prevents tampering once recorded.
+
 ## 2. The "Dirty Dozen" Attack Payloads (Expected: PERMISSION_DENIED)
 1. **Unauthenticated Write**: `create` to `/leaderboard/run_1` or `/pilot_achievements/u1` when `request.auth == null`.
 2. **Unverified Email Write**: `create` when `request.auth.token.email_verified == false`.

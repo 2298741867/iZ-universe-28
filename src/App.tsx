@@ -12,6 +12,7 @@ import { LeaderboardPanel } from './components/LeaderboardPanel';
 import { AchievementMedalsPanel } from './components/AchievementMedalsPanel';
 import { AchievementToast } from './components/AchievementToast';
 import { WorldExpeditionPanel } from './components/WorldExpeditionPanel';
+import { ExpansionPackModal } from './components/ExpansionPackModal';
 import { INITIAL_CLOUD_NODES, INITIAL_NETWORK_CONNECTIONS } from './data/mockCloudMesh';
 import { CloudNode } from './types/cloud';
 import {
@@ -35,6 +36,15 @@ import {
 import { onDriveAuthStateChanged, signInWithGoogle } from './services/firebase';
 import { audioSynth } from './utils/audio';
 import {
+  ExpansionEntitlement,
+  fetchCloudExpansionEntitlement,
+  loadLocalExpansionEntitlement,
+  saveLocalExpansionEntitlement,
+  startExpansionCheckout,
+  syncExpansionEntitlementToCloud,
+  verifyStripeExpansionSession,
+} from './services/expansion';
+import {
   Rocket,
   Globe,
   Activity,
@@ -48,7 +58,8 @@ import {
   HardDrive,
   Trophy,
   Medal,
-  Compass
+  Compass,
+  Flame,
 } from 'lucide-react';
 
 const SECTOR_STORAGE_KEY = 'ag_highest_sector_cleared_v1';
@@ -89,6 +100,15 @@ export default function App() {
   const achievementStoreRef = useRef<PilotAchievementStore>(achievementStore);
   achievementStoreRef.current = achievementStore;
 
+  const [expansionEntitlement, setExpansionEntitlement] = useState<ExpansionEntitlement | null>(() =>
+    loadLocalExpansionEntitlement()
+  );
+  const expansionEntitlementRef = useRef<ExpansionEntitlement | null>(expansionEntitlement);
+  expansionEntitlementRef.current = expansionEntitlement;
+  const [isExpansionModalOpen, setIsExpansionModalOpen] = useState(false);
+  const [isPurchasingExpansion, setIsPurchasingExpansion] = useState(false);
+  const [expansionPurchaseError, setExpansionPurchaseError] = useState<string | null>(null);
+
   const [toastQueue, setToastQueue] = useState<AchievementDefinition[]>([]);
 
   // Active flight run telemetry
@@ -122,7 +142,43 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toastQueue]);
 
-  // Subscribe to Firebase auth and merge cloud achievement progress on sign-in
+  // Verify Stripe Checkout return URL query params on mount
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    const sessionId = url.searchParams.get('expansion_session_id');
+    const canceled = url.searchParams.get('expansion_canceled');
+    if (!sessionId && !canceled) return;
+
+    url.searchParams.delete('expansion_session_id');
+    url.searchParams.delete('expansion_canceled');
+    window.history.replaceState({}, '', url.pathname + (url.search || '') + url.hash);
+
+    if (sessionId) {
+      setIsExpansionModalOpen(true);
+      setIsPurchasingExpansion(true);
+      setExpansionPurchaseError(null);
+      void verifyStripeExpansionSession(sessionId, authUser?.uid)
+        .then(async (entitlement) => {
+          expansionEntitlementRef.current = entitlement;
+          setExpansionEntitlement(entitlement);
+          audioSynth.playStepChime();
+          if (authUser && authUser.emailVerified) {
+            await syncExpansionEntitlementToCloud(entitlement).catch(() => {});
+          }
+        })
+        .catch((err: unknown) => {
+          setExpansionPurchaseError(
+            err instanceof Error ? err.message : 'Unable to verify Stripe payment.'
+          );
+        })
+        .finally(() => {
+          setIsPurchasingExpansion(false);
+        });
+    }
+  }, [authUser]);
+
+  // Subscribe to Firebase auth and merge cloud achievement progress + expansion entitlement on sign-in
   useEffect(() => {
     const unsub = onDriveAuthStateChanged(async (user) => {
       setAuthUser(user);
@@ -156,6 +212,15 @@ export default function App() {
           if (hasLocalProgress) {
             await syncAchievementsToCloud(current.baseline, current.unlockedIds);
           }
+        }
+
+        const cloudExpansion = await fetchCloudExpansionEntitlement(user.uid).catch(() => null);
+        if (cloudExpansion?.unlocked) {
+          expansionEntitlementRef.current = cloudExpansion;
+          setExpansionEntitlement(cloudExpansion);
+          saveLocalExpansionEntitlement(cloudExpansion);
+        } else if (expansionEntitlementRef.current?.unlocked) {
+          await syncExpansionEntitlementToCloud(expansionEntitlementRef.current).catch(() => {});
         }
       } catch (err: unknown) {
         let msg = err instanceof Error ? err.message : 'Unable to sync achievements.';
@@ -414,10 +479,38 @@ export default function App() {
 
   const handlePlaySector = useCallback((sector?: number) => {
     if (typeof sector === 'number' && sector >= 1) {
+      if (sector >= 4 && !expansionEntitlementRef.current?.unlocked) {
+        setIsExpansionModalOpen(true);
+        return;
+      }
       setCurrentSectorLevel(sector);
     }
     setActiveTab('flight');
   }, []);
+
+  const handlePurchaseExpansion = useCallback(async () => {
+    setIsPurchasingExpansion(true);
+    setExpansionPurchaseError(null);
+    try {
+      const result = await startExpansionCheckout(authUser?.uid);
+      if (result.mode === 'stripe') {
+        window.location.assign(result.checkoutUrl);
+        return;
+      }
+      expansionEntitlementRef.current = result.entitlement;
+      setExpansionEntitlement(result.entitlement);
+      audioSynth.playStepChime();
+      if (authUser && authUser.emailVerified) {
+        await syncExpansionEntitlementToCloud(result.entitlement).catch(() => {});
+      }
+    } catch (err: unknown) {
+      setExpansionPurchaseError(
+        err instanceof Error ? err.message : 'Unable to process $1.99 expansion pass.'
+      );
+    } finally {
+      setIsPurchasingExpansion(false);
+    }
+  }, [authUser]);
 
   // Audio Toggle
   const handleToggleAudio = () => {
@@ -627,15 +720,33 @@ export default function App() {
             </button>
           </div>
 
-          {/* Quick Copilot Launcher in Header */}
-          <button
-            onClick={() => setIsCopilotOpen(true)}
-            className="px-4 py-2 rounded-xl bg-slate-900 border border-cyan-500/40 hover:border-cyan-400 text-cyan-300 text-xs font-bold flex items-center gap-2 shadow-lg shadow-cyan-950/40 cursor-pointer transition-all"
-          >
-            <Bot className="w-4 h-4 text-cyan-400" />
-            <span>Pollux AI Copilot</span>
-            <span className="w-2 h-2 rounded-full bg-emerald-400" />
-          </button>
+          {/* Quick Expansion Store & Copilot Launchers */}
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <button
+              onClick={() => setIsExpansionModalOpen(true)}
+              className={`px-3.5 py-2 rounded-xl border text-xs font-bold flex items-center gap-2 cursor-pointer transition-all whitespace-nowrap ${
+                expansionEntitlement?.unlocked
+                  ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300 hover:border-emerald-400'
+                  : 'bg-amber-950/60 border-amber-400/50 text-amber-200 hover:bg-amber-900/70'
+              }`}
+            >
+              <Flame className="w-4 h-4 text-amber-400" />
+              <span>
+                {expansionEntitlement?.unlocked
+                  ? 'Vanguard Pack Active'
+                  : '$1.99 Extra Levels & Missiles'}
+              </span>
+            </button>
+
+            <button
+              onClick={() => setIsCopilotOpen(true)}
+              className="px-4 py-2 rounded-xl bg-slate-900 border border-cyan-500/40 hover:border-cyan-400 text-cyan-300 text-xs font-bold flex items-center gap-2 shadow-lg shadow-cyan-950/40 cursor-pointer transition-all"
+            >
+              <Bot className="w-4 h-4 text-cyan-400" />
+              <span>Pollux AI Copilot</span>
+              <span className="w-2 h-2 rounded-full bg-emerald-400" />
+            </button>
+          </div>
         </div>
 
         {/* View 1: 3D Antigravity Game Flight Simulator */}
@@ -656,7 +767,9 @@ export default function App() {
                 <span className="font-semibold text-cyan-400">Weaponry:</span>
                 <span>Dual Plasma Lasers</span>
                 <span className="text-slate-600">·</span>
-                <span>Repulsion Radius 5.0</span>
+                <span>
+                  {expansionEntitlement?.unlocked ? 'Heat-Seeking Missiles [H]' : 'Repulsion Radius 5.0'}
+                </span>
                 <span className="text-slate-600">·</span>
                 <span>Synthwave Audio</span>
               </div>
@@ -671,6 +784,8 @@ export default function App() {
               onOpenWorldExpeditions={() => setActiveTab('worlds')}
               worldsUnlocked={highestSectorCleared >= 1}
               sectorLevel={currentSectorLevel}
+              expansionUnlocked={Boolean(expansionEntitlement?.unlocked)}
+              onOpenExpansionStore={() => setIsExpansionModalOpen(true)}
               onOpenCopilot={() => setIsCopilotOpen(true)}
               onSaveToDrive={() => setActiveTab('drive')}
               onOpenLeaderboard={() => setActiveTab('leaderboard')}
@@ -921,6 +1036,20 @@ export default function App() {
         isOpen={isCopilotOpen}
         onClose={() => setIsCopilotOpen(false)}
         flightTelemetry={telemetry}
+      />
+
+      {/* $1.99 Vanguard Tactical Expansion Modal */}
+      <ExpansionPackModal
+        isOpen={isExpansionModalOpen}
+        onClose={() => setIsExpansionModalOpen(false)}
+        entitlement={expansionEntitlement}
+        onPurchase={handlePurchaseExpansion}
+        onLaunchSector={(sec) => {
+          setCurrentSectorLevel(sec);
+          setActiveTab('flight');
+        }}
+        purchasing={isPurchasingExpansion}
+        purchaseError={expansionPurchaseError}
       />
 
       {/* Ergonomic Collapsible Bottom Dock (Zero Viewport Occlusion) */}

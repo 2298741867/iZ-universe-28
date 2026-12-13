@@ -449,6 +449,219 @@ app.post('/api/genie/session', guardApiAccess, async (req, res) => {
   }
 });
 
+// Vanguard Tactical Expansion Pack ($1.99: Extra Sectors 4-8 + Heat-Seeking Missiles)
+const EXPANSION_PACK = {
+  id: 'vanguard_expansion_v1',
+  name: 'Vanguard Expansion: Extra Sectors 4–8 & Heat-Seeking Missiles',
+  priceCents: 199,
+  priceDisplay: '$1.99',
+  currency: 'usd',
+} as const;
+
+const EXPANSION_SIGNING_SECRET =
+  normalizeEnvValue(process.env.EXPANSION_SIGNING_SECRET) || crypto.randomBytes(32).toString('hex');
+
+function getStripeSecretKey(): string {
+  return normalizeEnvValue(process.env.STRIPE_SECRET_KEY);
+}
+
+function isValidStripeSessionId(value: unknown): value is string {
+  return typeof value === 'string' && /^cs_(?:test|live)_[a-zA-Z0-9_]{8,128}$/.test(value);
+}
+
+function resolveSafeReturnOrigin(req: express.Request): string {
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+  if (originHeader) {
+    try {
+      const parsed = new URL(originHeader);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        const forwardedHost =
+          typeof req.headers['x-forwarded-host'] === 'string'
+            ? req.headers['x-forwarded-host'].split(',')[0].trim()
+            : '';
+        const reqHost = req.get('host') || '';
+        if (
+          parsed.host === reqHost ||
+          (forwardedHost && parsed.host === forwardedHost) ||
+          (APP_URL_ORIGIN && parsed.origin === APP_URL_ORIGIN) ||
+          ALLOWED_ORIGINS.has(parsed.origin)
+        ) {
+          return parsed.origin;
+        }
+      }
+    } catch {
+      // Ignore invalid origin header
+    }
+  }
+  if (APP_URL_ORIGIN) return APP_URL_ORIGIN;
+  const proto = req.protocol === 'https' ? 'https' : 'http';
+  const host = req.get('host') || `127.0.0.1:${port}`;
+  return `${proto}://${host}`;
+}
+
+function signExpansionReceipt(receiptId: string, uid: string, billingMode: 'stripe' | 'sandbox_preview'): string {
+  return crypto
+    .createHmac('sha256', EXPANSION_SIGNING_SECRET)
+    .update(`${EXPANSION_PACK.id}:${receiptId}:${uid || 'guest'}:${billingMode}:${EXPANSION_PACK.priceCents}`)
+    .digest('hex');
+}
+
+app.get('/api/expansion/config', guardApiAccess, (_req, res) => {
+  const stripeConfigured = Boolean(getStripeSecretKey());
+  return res.json({
+    packId: EXPANSION_PACK.id,
+    name: EXPANSION_PACK.name,
+    priceCents: EXPANSION_PACK.priceCents,
+    priceDisplay: EXPANSION_PACK.priceDisplay,
+    currency: EXPANSION_PACK.currency,
+    stripeConfigured,
+    billingMode: stripeConfigured ? 'stripe' : 'sandbox_preview',
+  });
+});
+
+app.post('/api/expansion/checkout', guardApiAccess, async (req, res) => {
+  try {
+    const stripeSecret = getStripeSecretKey();
+    const uid = typeof req.body?.uid === 'string' ? req.body.uid.slice(0, 128) : 'guest';
+
+    if (!stripeSecret) {
+      return res.json({
+        mode: 'sandbox_preview',
+        packId: EXPANSION_PACK.id,
+        priceCents: EXPANSION_PACK.priceCents,
+        priceDisplay: EXPANSION_PACK.priceDisplay,
+        message: 'Live Stripe key is not configured; sandbox preview activation is available.',
+      });
+    }
+
+    const baseOrigin = resolveSafeReturnOrigin(req);
+    const params = new URLSearchParams();
+    params.set('mode', 'payment');
+    params.set('success_url', `${baseOrigin}/?expansion_session_id={CHECKOUT_SESSION_ID}`);
+    params.set('cancel_url', `${baseOrigin}/?expansion_canceled=1`);
+    params.set('line_items[0][price_data][currency]', EXPANSION_PACK.currency);
+    params.set('line_items[0][price_data][unit_amount]', String(EXPANSION_PACK.priceCents));
+    params.set('line_items[0][price_data][product_data][name]', EXPANSION_PACK.name);
+    params.set(
+      'line_items[0][price_data][product_data][description]',
+      'Unlocks Extra Orbital Sectors 4–8 and Twin Heat-Seeking Missiles.'
+    );
+    params.set('line_items[0][quantity]', '1');
+    params.set('metadata[packId]', EXPANSION_PACK.id);
+    params.set('metadata[uid]', uid);
+
+    const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${stripeSecret}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: params.toString(),
+    });
+
+    const data = (await stripeRes.json()) as {
+      id?: string;
+      url?: string;
+      error?: { message?: string };
+    };
+
+    if (!stripeRes.ok || !data?.url || !data?.id) {
+      return res.status(502).json({
+        error: data?.error?.message || 'Unable to create Stripe checkout session.',
+      });
+    }
+
+    return res.json({
+      mode: 'stripe',
+      sessionId: data.id,
+      checkoutUrl: data.url,
+    });
+  } catch (error: any) {
+    console.error('Error in /api/expansion/checkout:', error);
+    return res.status(500).json({
+      error: error?.message || 'Checkout initialization failed.',
+    });
+  }
+});
+
+app.post('/api/expansion/verify', guardApiAccess, async (req, res) => {
+  try {
+    const { sessionId, uid = 'guest' } = req.body ?? {};
+    if (!isValidStripeSessionId(sessionId)) {
+      return res.status(400).json({ error: 'Invalid Stripe checkout session ID.' });
+    }
+
+    const stripeSecret = getStripeSecretKey();
+    if (!stripeSecret) {
+      return res.status(503).json({ error: 'Stripe secret key is not configured on the server.' });
+    }
+
+    const stripeRes = await fetch(
+      `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${stripeSecret}`,
+        },
+      }
+    );
+
+    const sessionData = (await stripeRes.json()) as {
+      id?: string;
+      payment_status?: string;
+      amount_total?: number;
+      error?: { message?: string };
+    };
+
+    if (!stripeRes.ok) {
+      return res.status(502).json({
+        error: sessionData?.error?.message || 'Unable to verify Stripe payment session.',
+      });
+    }
+
+    if (sessionData.payment_status !== 'paid' || (sessionData.amount_total ?? 0) < EXPANSION_PACK.priceCents) {
+      return res.status(402).json({ error: 'Checkout session payment has not completed.' });
+    }
+
+    const safeUid = typeof uid === 'string' ? uid.slice(0, 128) : 'guest';
+    const receiptId = sessionData.id || sessionId;
+    return res.json({
+      unlocked: true,
+      packId: EXPANSION_PACK.id,
+      priceCents: EXPANSION_PACK.priceCents,
+      billingMode: 'stripe',
+      receiptId,
+      unlockedAt: new Date().toISOString(),
+      signature: signExpansionReceipt(receiptId, safeUid, 'stripe'),
+    });
+  } catch (error: any) {
+    console.error('Error in /api/expansion/verify:', error);
+    return res.status(500).json({
+      error: error?.message || 'Payment verification failed.',
+    });
+  }
+});
+
+app.post('/api/expansion/activate-preview', guardApiAccess, (req, res) => {
+  const stripeSecret = getStripeSecretKey();
+  if (stripeSecret) {
+    return res.status(403).json({
+      error: 'Sandbox preview activation is disabled when live Stripe billing is active.',
+    });
+  }
+
+  const safeUid = typeof req.body?.uid === 'string' && req.body.uid.trim() ? req.body.uid.trim().slice(0, 128) : 'guest';
+  const receiptId = `sandbox_199_${crypto.randomBytes(6).toString('hex')}`;
+  return res.json({
+    unlocked: true,
+    packId: EXPANSION_PACK.id,
+    priceCents: EXPANSION_PACK.priceCents,
+    billingMode: 'sandbox_preview',
+    receiptId,
+    unlockedAt: new Date().toISOString(),
+    signature: signExpansionReceipt(receiptId, safeUid, 'sandbox_preview'),
+  });
+});
+
 // Cloud Run deployment health check endpoint
 app.get('/health', (_req, res) => {
   res.status(200).json({ status: 'healthy', uptime: process.uptime(), service: 'antigravity-server' });
@@ -517,6 +730,16 @@ const reportTelemetryDecl: FunctionDeclaration = {
   name: 'reportTelemetry',
   description:
     'Reads the latest live AGP-1 spacecraft flight telemetry (score, distance AU, near misses, shield energy, surge tier).',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {},
+  },
+};
+
+const launchHeatSeekingMissilesDecl: FunctionDeclaration = {
+  name: 'launchHeatSeekingMissiles',
+  description:
+    'Launches a twin salvo of heat-seeking missiles locked onto the nearest planetary cores or gravity wells.',
   parameters: {
     type: Type.OBJECT,
     properties: {},
@@ -656,6 +879,7 @@ async function startServer() {
                 relaunchFlightDecl,
                 openDriveBackupDecl,
                 reportTelemetryDecl,
+                launchHeatSeekingMissilesDecl,
               ],
             },
           ],
@@ -663,6 +887,7 @@ async function startServer() {
 Keep your spoken replies crisp, natural, calm, and concise (1-3 sentences) so the pilot can focus on flying.
 You can control ship systems directly using your tools:
 - Call firePlasmaBlasters when the pilot asks to fire, shoot, or blast targets.
+- Call launchHeatSeekingMissiles when the pilot asks to fire heat-seeking missiles, seekers, or homing missiles.
 - Call setAntigravityShield(active=true/false) when the pilot asks to raise/activate or drop/lower shields.
 - Call relaunchFlight when the pilot wants to restart or relaunch.
 - Call openDriveBackup when the pilot asks to save or back up telemetry to Google Drive.
@@ -734,6 +959,9 @@ Greet the pilot briefly once connected and confirm voice comms are live.`,
               } else if (call.name === 'openDriveBackup') {
                 clientWs.send(JSON.stringify({ type: 'action', action: 'SAVE_TO_DRIVE' }));
                 toolResponse = { status: 'opened', message: 'Google Drive workspace opened.' };
+              } else if (call.name === 'launchHeatSeekingMissiles') {
+                clientWs.send(JSON.stringify({ type: 'action', action: 'FIRE_MISSILES' }));
+                toolResponse = { status: 'launched', message: 'Twin heat-seeking missile salvo launched.' };
               } else if (call.name === 'reportTelemetry') {
                 toolResponse = { telemetry: latestTelemetry };
               }
@@ -805,7 +1033,15 @@ Greet the pilot briefly once connected and confirm voice comms are live.`,
   });
 }
 
-export { app, normalizeEnvValue, sanitizeFlightTelemetry, guardApiAccess, limitChatResources };
+export {
+  app,
+  EXPANSION_PACK,
+  isValidStripeSessionId,
+  normalizeEnvValue,
+  sanitizeFlightTelemetry,
+  guardApiAccess,
+  limitChatResources,
+};
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   startServer();

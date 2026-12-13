@@ -337,6 +337,7 @@ class LivePilotVoiceClient {
 
     const badgeLabels: Record<VoiceActionType, string> = {
       FIRE_LASERS: 'LASERS FIRED',
+      FIRE_MISSILES: 'SEEKERS LAUNCHED',
       ACTIVATE_SHIELD: 'SHIELD ENGAGED',
       DEACTIVATE_SHIELD: 'SHIELD DROPPED',
       RELAUNCH_GAME: 'RELAUNCHED',

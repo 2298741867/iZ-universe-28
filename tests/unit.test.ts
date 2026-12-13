@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import { describe, it } from 'node:test';
-import { app, normalizeEnvValue, sanitizeFlightTelemetry } from '../server.ts';
+import {
+  app,
+  EXPANSION_PACK,
+  isValidStripeSessionId,
+  normalizeEnvValue,
+  sanitizeFlightTelemetry,
+} from '../server.ts';
+import { getSectorDefinition } from '../src/data/sectors.ts';
 import { normalizeFeatures, scoreTelemetryHealth } from '../src/ml/tensorflowEngine.ts';
 import { CovenantTelemetry } from '../src/telemetry/otel.ts';
 
@@ -107,5 +114,76 @@ describe('iZ-universe-28 ML & OpenTelemetry modules', () => {
     const span = otel.startSpan('flight.tick', { speed: 12 });
     span.end({ ok: true });
     assert.equal(otel.toOtlpPayload().resourceSpans[0].scopeSpans[0].spans.length, 1);
+  });
+});
+
+describe('$1.99 Vanguard Tactical Expansion Pack', () => {
+  it('validates Stripe checkout session IDs and sector definitions', () => {
+    assert.equal(isValidStripeSessionId('cs_test_a1234567890_XYZ'), true);
+    assert.equal(isValidStripeSessionId('bad-id'), false);
+    assert.equal(isValidStripeSessionId('cs_live_invalid/path'), false);
+
+    assert.equal(EXPANSION_PACK.id, 'vanguard_expansion_v1');
+    assert.equal(EXPANSION_PACK.priceCents, 199);
+
+    const sector1 = getSectorDefinition(1);
+    const sector4 = getSectorDefinition(4);
+    const sector8 = getSectorDefinition(8);
+    assert.equal(sector1.isPremium, false);
+    assert.equal(sector4.isPremium, true);
+    assert.equal(sector4.codeName, 'Magnetar Veil');
+    assert.equal(sector8.isPremium, true);
+    assert.equal(sector8.codeName, 'Omega Event Horizon');
+  });
+
+  it('serves /api/expansion endpoints and enforces validation over HTTP', async () => {
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve, reject) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+      s.once('error', reject);
+    });
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const base = `http://127.0.0.1:${port}`;
+
+      const cfgRes = await fetch(`${base}/api/expansion/config`);
+      assert.equal(cfgRes.status, 200);
+      const cfg = (await cfgRes.json()) as Record<string, unknown>;
+      assert.equal(cfg.packId, 'vanguard_expansion_v1');
+      assert.equal(cfg.priceCents, 199);
+
+      const checkoutRes = await fetch(`${base}/api/expansion/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid: 'pilot_test' }),
+      });
+      assert.equal(checkoutRes.status, 200);
+      const checkoutBody = (await checkoutRes.json()) as Record<string, unknown>;
+      assert.ok(checkoutBody.mode === 'stripe' || checkoutBody.mode === 'sandbox_preview');
+
+      const badVerify = await fetch(`${base}/api/expansion/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: 'invalid_session' }),
+      });
+      assert.equal(badVerify.status, 400);
+
+      if (!cfg.stripeConfigured) {
+        const previewRes = await fetch(`${base}/api/expansion/activate-preview`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ uid: 'pilot_test' }),
+        });
+        assert.equal(previewRes.status, 200);
+        const previewBody = (await previewRes.json()) as Record<string, unknown>;
+        assert.equal(previewBody.unlocked, true);
+        assert.equal(previewBody.priceCents, 199);
+        assert.equal(previewBody.billingMode, 'sandbox_preview');
+        assert.ok(typeof previewBody.signature === 'string' && previewBody.signature.length >= 16);
+      }
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
   });
 });

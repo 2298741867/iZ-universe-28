@@ -163,6 +163,54 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    // PilotEntitlement Validation Blueprint
+    function isValidPilotEntitlement(data) {
+      return data is map &&
+        data.keys().hasAll([
+          'userId',
+          'packId',
+          'priceCents',
+          'billingMode',
+          'receiptId',
+          'extraLevelsUnlocked',
+          'heatSeekingMissilesUnlocked',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId',
+          'packId',
+          'priceCents',
+          'billingMode',
+          'receiptId',
+          'extraLevelsUnlocked',
+          'heatSeekingMissilesUnlocked',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.userId is string &&
+        data.userId.size() >= 1 &&
+        data.userId.size() <= 128 &&
+        data.userId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.userId == request.auth.uid &&
+        data.packId is string &&
+        data.packId == 'vanguard_expansion_v1' &&
+        data.priceCents is int &&
+        data.priceCents == 199 &&
+        data.billingMode is string &&
+        data.billingMode in ['stripe', 'sandbox_preview'] &&
+        data.receiptId is string &&
+        data.receiptId.size() >= 4 &&
+        data.receiptId.size() <= 128 &&
+        data.receiptId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.extraLevelsUnlocked is bool &&
+        data.extraLevelsUnlocked == true &&
+        data.heatSeekingMissilesUnlocked is bool &&
+        data.heatSeekingMissilesUnlocked == true &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     match /leaderboard/{entryId} {
       // Single doc read checks isValidId and resource.data
       allow get: if isValidId(entryId) && (
@@ -241,6 +289,28 @@ service cloud.firestore {
           'unlockedIds',
           'updatedAt'
         ]);
+
+      // Delete: Authenticated verified owner only
+      allow delete: if isEmailVerified() &&
+        isValidId(userId) &&
+        isOwner(userId);
+    }
+
+    match /pilot_entitlements/{userId} {
+      // Owner-only single document read; list scraping forbidden
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      // Create: Authenticated verified owner recording $1.99 pack entitlement
+      allow create: if isEmailVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidPilotEntitlement(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      // Entitlement records are immutable once created
+      allow update: if false;
 
       // Delete: Authenticated verified owner only
       allow delete: if isEmailVerified() &&

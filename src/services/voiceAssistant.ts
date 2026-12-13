@@ -18,6 +18,7 @@ export interface FlightTelemetryContext {
 
 export type VoiceActionType =
   | 'FIRE_LASERS'
+  | 'FIRE_MISSILES'
   | 'ACTIVATE_SHIELD'
   | 'DEACTIVATE_SHIELD'
   | 'STATUS_REPORT'
