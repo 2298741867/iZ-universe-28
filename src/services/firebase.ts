@@ -17,14 +17,14 @@ import firebaseConfigFile from '@/firebase-applet-config.json';
 const fallbackConfig = {
   projectId: "coffee-spark-ai-barista-43f56",
   appId: "1:12252644240:web:2bdb9e2aadecf854b42915",
-  apiKey: "AIzaSyBZLaKdmlgCJvjOsAHTcS9E0ru3mOPgomE",
+  apiKey: (import.meta as any).env?.VITE_FIREBASE_API_KEY || "",
   authDomain: "coffee-spark-ai-barista-43f56.firebaseapp.com",
   firestoreDatabaseId: "ai-studio-antigravitymulti-ac53aed9-7aa3-48c6-b8da-fea8da03570c",
   storageBucket: "coffee-spark-ai-barista-43f56.firebasestorage.app",
   messagingSenderId: "12252644240"
 };
 
-const firebaseConfig = (firebaseConfigFile && firebaseConfigFile.apiKey)
+const firebaseConfig = (firebaseConfigFile && firebaseConfigFile.apiKey && !firebaseConfigFile.apiKey.startsWith('REPLACE_'))
   ? firebaseConfigFile
   : fallbackConfig;
 
