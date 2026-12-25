@@ -668,7 +668,7 @@ app.get('/health', (_req, res) => {
 });
 
 // Ensure unknown /api/* routes and API middleware errors always return JSON (never HTML)
-app.all('/api/*', (_req, res) => {
+app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'API endpoint not found.' });
 });
 
@@ -762,7 +762,8 @@ async function startServer() {
   } else {
     app.use(express.static(distPath));
     app.use(express.static(path.resolve(__dirname, 'public')));
-    app.get('*', (_req, res) => {
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return next();
       if (fs.existsSync(indexHtml)) {
         res.sendFile(indexHtml);
       } else {
