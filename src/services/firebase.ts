@@ -1,18 +1,21 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
+import { initializeApp, getApps, getApp, type FirebaseApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
   signOut,
   onAuthStateChanged,
-  User
+  type Auth,
+  type User
 } from 'firebase/auth';
 import {
   getFirestore,
   doc,
-  getDocFromServer
+  getDocFromServer,
+  type Firestore
 } from 'firebase/firestore';
 import firebaseConfigFile from '@/firebase-applet-config.json';
+import { resolveFirebaseApiKey } from './firebaseConfig';
 
 const fallbackConfig = {
   projectId: "coffee-spark-ai-barista-43f56",
@@ -24,26 +27,62 @@ const fallbackConfig = {
   messagingSenderId: "12252644240"
 };
 
-const firebaseConfig = (firebaseConfigFile && firebaseConfigFile.apiKey && !firebaseConfigFile.apiKey.startsWith('REPLACE_'))
-  ? firebaseConfigFile
-  : fallbackConfig;
+const resolvedApiKey = resolveFirebaseApiKey(
+  firebaseConfigFile?.apiKey,
+  (import.meta as any).env?.VITE_FIREBASE_API_KEY
+);
 
-// Initialize Firebase App safely (singleton)
-let appInstance;
-try {
-  appInstance = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
-} catch {
-  appInstance = getApps().length > 0 ? getApp() : initializeApp(fallbackConfig);
+const firebaseConfig = {
+  ...(resolvedApiKey && firebaseConfigFile?.apiKey === resolvedApiKey ? firebaseConfigFile : fallbackConfig),
+  apiKey: resolvedApiKey
+};
+
+export const isFirebaseConfigured = Boolean(resolvedApiKey);
+
+const FIREBASE_UNCONFIGURED_MESSAGE =
+  'Firebase is not configured. Set VITE_FIREBASE_API_KEY or provide a real apiKey in firebase-applet-config.json.';
+
+// Initialize Firebase App safely (singleton). Missing/placeholder keys must not crash the UI.
+let appInstance: FirebaseApp | null = null;
+let dbInstance: Firestore | null = null;
+let authInstance: Auth | null = null;
+
+if (isFirebaseConfigured) {
+  try {
+    appInstance = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
+    dbInstance = getFirestore(
+      appInstance,
+      (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || fallbackConfig.firestoreDatabaseId
+    );
+    authInstance = getAuth(appInstance);
+  } catch (error) {
+    console.error('Firebase initialization failed:', error);
+    appInstance = getApps().length > 0 ? getApp() : null;
+    dbInstance = null;
+    authInstance = null;
+  }
 }
 
-export const db = getFirestore(
-  appInstance,
-  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || fallbackConfig.firestoreDatabaseId
-);
-export const auth = getAuth(appInstance);
+export const db = dbInstance;
+export const auth = authInstance;
+
+export function requireFirestore(): Firestore {
+  if (!db) {
+    throw new Error(FIREBASE_UNCONFIGURED_MESSAGE);
+  }
+  return db;
+}
+
+export function requireAuth(): Auth {
+  if (!auth) {
+    throw new Error(FIREBASE_UNCONFIGURED_MESSAGE);
+  }
+  return auth;
+}
 
 // Validate Firestore connection on startup
 async function testConnection() {
+  if (!db) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -88,13 +127,13 @@ export function handleFirestoreError(
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: auth?.currentUser?.uid,
+      email: auth?.currentUser?.email,
+      emailVerified: auth?.currentUser?.emailVerified,
+      isAnonymous: auth?.currentUser?.isAnonymous,
+      tenantId: auth?.currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        auth?.currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -150,7 +189,7 @@ export function setStoredAccessToken(token: string | null) {
  * Initiates standard Google Sign-In popup (for Leaderboard & Auth)
  */
 export async function signInWithGoogle(): Promise<User> {
-  const result = await signInWithPopup(auth, basicGoogleProvider);
+  const result = await signInWithPopup(requireAuth(), basicGoogleProvider);
   return result.user;
 }
 
@@ -159,7 +198,7 @@ export async function signInWithGoogle(): Promise<User> {
  */
 export async function signInWithGoogleDrive(): Promise<{ user: User; accessToken: string }> {
   try {
-    const result = await signInWithPopup(auth, googleProvider);
+    const result = await signInWithPopup(requireAuth(), googleProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     const accessToken = credential?.accessToken;
 
@@ -182,7 +221,9 @@ export async function signInWithGoogleDrive(): Promise<{ user: User; accessToken
  * Signs out the current user and clears stored Drive tokens
  */
 export async function signOutDrive(): Promise<void> {
-  await signOut(auth);
+  if (auth) {
+    await signOut(auth);
+  }
   setStoredAccessToken(null);
 }
 
@@ -190,5 +231,9 @@ export async function signOutDrive(): Promise<void> {
  * Subscribe to Auth State changes
  */
 export function onDriveAuthStateChanged(callback: (user: User | null) => void) {
+  if (!auth) {
+    callback(null);
+    return () => {};
+  }
   return onAuthStateChanged(auth, callback);
 }

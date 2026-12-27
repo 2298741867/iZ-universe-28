@@ -6,9 +6,13 @@ import {
   EXPANSION_PACK,
   isValidStripeSessionId,
   normalizeEnvValue,
+  publicGeminiError,
   sanitizeFlightTelemetry,
+  shouldServeSpaFallback,
+  timingSafeMatch,
 } from '../server.ts';
 import { getSectorDefinition } from '../src/data/sectors.ts';
+import { isUsableFirebaseApiKey, resolveFirebaseApiKey } from '../src/services/firebaseConfig.ts';
 import { normalizeFeatures, scoreTelemetryHealth } from '../src/ml/tensorflowEngine.ts';
 import { CovenantTelemetry } from '../src/telemetry/otel.ts';
 
@@ -50,6 +54,14 @@ describe('iZ-universe-28 server guards & helpers', () => {
       const port = (server.address() as AddressInfo).port;
       const base = `http://127.0.0.1:${port}`;
 
+      const health = await fetch(`${base}/api/health`);
+      assert.equal(health.status, 200);
+      const healthBody = (await health.json()) as { status?: string };
+      assert.equal(healthBody.status, 'healthy');
+
+      const legacyHealth = await fetch(`${base}/health`);
+      assert.equal(legacyHealth.status, 200);
+
       const badAudio = await fetch(`${base}/api/audio/transcribe`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -82,6 +94,33 @@ describe('iZ-universe-28 server guards & helpers', () => {
         server.close((err) => (err ? reject(err) : resolve()))
       );
     }
+  });
+});
+
+describe('iZ-universe-28 reliability helpers', () => {
+  it('rejects placeholder Firebase API keys and prefers a usable config or env key', () => {
+    assert.equal(isUsableFirebaseApiKey(''), false);
+    assert.equal(isUsableFirebaseApiKey('REPLACE_WITH_FIREBASE_API_KEY'), false);
+    assert.equal(isUsableFirebaseApiKey('MY_FIREBASE_API_KEY'), false);
+    assert.equal(isUsableFirebaseApiKey('AIzaSyExampleKeyValue123'), true);
+    assert.equal(resolveFirebaseApiKey('REPLACE_WITH_FIREBASE_API_KEY', ''), '');
+    assert.equal(resolveFirebaseApiKey('REPLACE_WITH_FIREBASE_API_KEY', 'AIzaSyEnvKeyValue123'), 'AIzaSyEnvKeyValue123');
+    assert.equal(resolveFirebaseApiKey('AIzaSyConfigKeyValue123', 'AIzaSyEnvKeyValue123'), 'AIzaSyConfigKeyValue123');
+  });
+
+  it('does not leak upstream Gemini error messages and keeps SPA fallbacks off asset paths', () => {
+    assert.deepEqual(publicGeminiError({ status: 429, message: 'quota for project xyz' }, 'fallback'), {
+      status: 429,
+      error: 'Gemini rate limit reached. Please try again later.',
+    });
+    assert.deepEqual(publicGeminiError({ status: 500, message: 'internal stack' }, 'Pollux copilot communication link failed.'), {
+      status: 500,
+      error: 'Pollux copilot communication link failed.',
+    });
+    assert.equal(shouldServeSpaFallback('/leaderboard'), true);
+    assert.equal(shouldServeSpaFallback('/assets/missing.js'), false);
+    assert.equal(timingSafeMatch('secret-token', 'secret-token'), true);
+    assert.equal(timingSafeMatch('secret-token', 'other-token'), false);
   });
 });
 

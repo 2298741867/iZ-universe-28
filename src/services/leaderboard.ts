@@ -12,7 +12,7 @@ import {
   serverTimestamp,
   Timestamp
 } from 'firebase/firestore';
-import { db, auth, handleFirestoreError, OperationType } from './firebase';
+import { auth, handleFirestoreError, OperationType, requireFirestore } from './firebase';
 
 // Synchronized validation constants matching firebase-blueprint.json and firestore.rules
 export const LEADERBOARD_LIMITS = {
@@ -87,8 +87,15 @@ export function subscribeToLeaderboard(
   onError: (error: Error) => void
 ): () => void {
   const path = 'leaderboard';
+  let firestore;
+  try {
+    firestore = requireFirestore();
+  } catch (error) {
+    onError(error instanceof Error ? error : new Error(String(error)));
+    return () => {};
+  }
   const q = query(
-    collection(db, path),
+    collection(firestore, path),
     where('score', '>=', 0),
     orderBy('score', 'desc'),
     limit(50)
@@ -128,18 +135,22 @@ export function subscribeToLeaderboard(
  * Persist a verified pilot flight run to Firestore `/leaderboard/{entryId}`.
  */
 export async function submitLeaderboardScore(input: SubmitScoreInput): Promise<string> {
-  const user = auth.currentUser;
+  const user = auth?.currentUser;
   if (!user) {
     throw new Error('Please sign in with Google before submitting a score to the global leaderboard.');
   }
+  if (!user.emailVerified) {
+    throw new Error('Verify your Google account email before submitting a leaderboard score.');
+  }
 
+  const firestore = requireFirestore();
   const sanitized = sanitizeScorePayload(input);
   const randSuffix = Math.random().toString(36).slice(2, 8).replace(/[^a-zA-Z0-9]/g, 'x');
   const entryId = `run_${Date.now()}_${randSuffix}`;
   const docPath = `leaderboard/${entryId}`;
 
   try {
-    await setDoc(doc(db, 'leaderboard', entryId), {
+    await setDoc(doc(firestore, 'leaderboard', entryId), {
       userId: user.uid,
       pilotName: sanitized.pilotName,
       score: sanitized.score,
@@ -164,11 +175,20 @@ export async function updateLeaderboardPilotName(entryId: string, newPilotName: 
     throw new Error('Invalid leaderboard entry ID.');
   }
 
+  const user = auth?.currentUser;
+  if (!user) {
+    throw new Error('Please sign in with Google before updating a leaderboard callsign.');
+  }
+  if (!user.emailVerified) {
+    throw new Error('Verify your Google account email before updating a leaderboard callsign.');
+  }
+
+  const firestore = requireFirestore();
   const pilotName = sanitizePilotName(newPilotName);
   const docPath = `leaderboard/${entryId}`;
 
   try {
-    await updateDoc(doc(db, 'leaderboard', entryId), {
+    await updateDoc(doc(firestore, 'leaderboard', entryId), {
       pilotName,
       updatedAt: serverTimestamp()
     });
@@ -185,9 +205,18 @@ export async function deleteLeaderboardEntry(entryId: string): Promise<void> {
     throw new Error('Invalid leaderboard entry ID.');
   }
 
+  const user = auth?.currentUser;
+  if (!user) {
+    throw new Error('Please sign in with Google before deleting a leaderboard entry.');
+  }
+  if (!user.emailVerified) {
+    throw new Error('Verify your Google account email before deleting a leaderboard entry.');
+  }
+
+  const firestore = requireFirestore();
   const docPath = `leaderboard/${entryId}`;
   try {
-    await deleteDoc(doc(db, 'leaderboard', entryId));
+    await deleteDoc(doc(firestore, 'leaderboard', entryId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, docPath);
   }

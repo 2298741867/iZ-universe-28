@@ -79,7 +79,11 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('flight');
   const [audioEnabled, setAudioEnabled] = useState(true);
   const [cloudNodes, setCloudNodes] = useState<CloudNode[]>(INITIAL_CLOUD_NODES);
-  const [selectedNode, setSelectedNode] = useState<CloudNode | null>(INITIAL_CLOUD_NODES[0]);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(INITIAL_CLOUD_NODES[0]?.id ?? null);
+  const selectedNode = useMemo(
+    () => cloudNodes.find((node) => node.id === selectedNodeId) ?? null,
+    [cloudNodes, selectedNodeId]
+  );
   const [isDockCollapsed, setIsDockCollapsed] = useState(false);
   const [isCopilotOpen, setIsCopilotOpen] = useState(false);
 
@@ -520,7 +524,7 @@ export default function App() {
 
   // Node Actions
   const handleSelectNode = (node: CloudNode) => {
-    setSelectedNode(node);
+    setSelectedNodeId(node.id);
     audioSynth.playNearMiss();
   };
 
@@ -588,8 +592,7 @@ export default function App() {
 
   const handleSimulateOutage = (nodeId: string) => {
     handleInduceFailure(nodeId);
-    const target = cloudNodes.find((n) => n.id === nodeId);
-    if (target) setSelectedNode(target);
+    setSelectedNodeId(nodeId);
   };
 
   return (
@@ -874,7 +877,7 @@ export default function App() {
                 <PlanetaryMeshCanvas
                   nodes={cloudNodes}
                   connections={INITIAL_NETWORK_CONNECTIONS}
-                  selectedNodeId={selectedNode ? selectedNode.id : null}
+                  selectedNodeId={selectedNodeId}
                   onSelectNode={handleSelectNode}
                 />
               </div>
@@ -969,7 +972,7 @@ export default function App() {
                           <td className="px-6 py-4 text-right">
                             <button
                               onClick={() => {
-                                setSelectedNode(node);
+                                setSelectedNodeId(node.id);
                                 setActiveTab('planetary');
                               }}
                               className="px-3 py-1.5 rounded-lg text-xs font-semibold text-cyan-400 bg-cyan-950/40 border border-cyan-800/40 hover:bg-cyan-900/50 transition-colors cursor-pointer"
