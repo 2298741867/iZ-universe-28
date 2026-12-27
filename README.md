@@ -7,7 +7,7 @@ Interactive Three.js 3D Antigravity game and multi-cloud planetary infrastructur
 - **3D Antigravity Flight & Multi-Cloud Orchestration**:
   - Interactive Three.js planetary flight experience (`antigravity_game.html` & React dashboard) with Firebase/Firestore leaderboards (`firestore.rules`).
 - **Hardened Gemini Backend (`server.ts`)**:
-  - Per-IP and global rate limiting, input validation, strict payload caps, optional `API_AUTH_TOKEN` / `ALLOWED_ORIGINS` guards, and `/api/health`.
+  - Per-IP and global rate limiting, input validation, strict payload caps, optional `API_AUTH_TOKEN` / `ALLOWED_ORIGINS` guards, and `/health` plus `/api/health`.
 - **Observability, ML & IaC**:
   - OpenTelemetry tracing (`src/telemetry/otel.ts`), TensorFlow/LiteRT scoring (`src/ml/tensorflowEngine.ts`), Web Journeys runner (`journeys/`), and Terraform Cloud Run IaC (`terraform/`).
 
@@ -15,6 +15,7 @@ Interactive Three.js 3D Antigravity game and multi-cloud planetary infrastructur
 
 - Node.js 22+
 - A Gemini API key (`GEMINI_API_KEY`) for AI endpoints
+- A Firebase web API key (`VITE_FIREBASE_API_KEY` or a real `apiKey` in `firebase-applet-config.json`) for leaderboard, medals sync, and Google Drive. The rest of the UI still loads if Firebase is unconfigured.
 
 ## Getting Started
 

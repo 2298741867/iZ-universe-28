@@ -1,5 +1,5 @@
 import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { auth, handleFirestoreError, OperationType, requireFirestore } from './firebase';
 import {
   CAMPAIGN_SECTORS,
   ExtraSectorDefinition,
@@ -157,7 +157,7 @@ export async function fetchCloudExpansionEntitlement(
 ): Promise<ExpansionEntitlement | null> {
   const docPath = `pilot_entitlements/${uid}`;
   try {
-    const snap = await getDoc(doc(db, 'pilot_entitlements', uid));
+    const snap = await getDoc(doc(requireFirestore(), 'pilot_entitlements', uid));
     if (!snap.exists()) return null;
     const data = snap.data();
     if (!data || !data.extraLevelsUnlocked || !data.heatSeekingMissilesUnlocked) return null;
@@ -177,15 +177,16 @@ export async function fetchCloudExpansionEntitlement(
 export async function syncExpansionEntitlementToCloud(
   entitlement: ExpansionEntitlement
 ): Promise<void> {
-  const user = auth.currentUser;
+  const user = auth?.currentUser;
   if (!user || !user.emailVerified) return;
 
+  const firestore = requireFirestore();
   const uid = user.uid;
   const docPath = `pilot_entitlements/${uid}`;
   const safeReceipt = (entitlement.receiptId || 'sandbox_199').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
 
   try {
-    const ref = doc(db, 'pilot_entitlements', uid);
+    const ref = doc(firestore, 'pilot_entitlements', uid);
     const existing = await getDoc(ref);
     if (existing.exists()) {
       return;

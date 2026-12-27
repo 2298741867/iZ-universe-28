@@ -6,7 +6,7 @@ import {
   deleteDoc,
   serverTimestamp
 } from 'firebase/firestore';
-import { db, auth, handleFirestoreError, OperationType } from './firebase';
+import { auth, handleFirestoreError, OperationType, requireFirestore } from './firebase';
 import {
   AchievementDefinition,
   AchievementProgress,
@@ -374,7 +374,7 @@ export async function fetchCloudAchievements(
 ): Promise<{ stats: AchievementStats; unlockedIds: string[] } | null> {
   const docPath = `pilot_achievements/${uid}`;
   try {
-    const snap = await getDoc(doc(db, 'pilot_achievements', uid));
+    const snap = await getDoc(doc(requireFirestore(), 'pilot_achievements', uid));
     if (!snap.exists()) {
       knownCloudDocUid = null;
       return null;
@@ -405,9 +405,10 @@ export async function syncAchievementsToCloud(
   stats: AchievementStats,
   unlockedIds: string[]
 ): Promise<void> {
-  const user = auth.currentUser;
+  const user = auth?.currentUser;
   if (!user || !user.emailVerified) return;
 
+  const firestore = requireFirestore();
   const uid = user.uid;
   const docPath = `pilot_achievements/${uid}`;
   const cleanStats = sanitizeStats(stats);
@@ -429,7 +430,7 @@ export async function syncAchievementsToCloud(
   };
 
   try {
-    const ref = doc(db, 'pilot_achievements', uid);
+    const ref = doc(firestore, 'pilot_achievements', uid);
     if (knownCloudDocUid === uid) {
       await updateDoc(ref, mutablePayload);
     } else {
@@ -459,11 +460,12 @@ export async function resetAllAchievements(clearCloud: boolean): Promise<PilotAc
   };
   saveLocalAchievementStore(emptyStore);
 
-  if (clearCloud && auth.currentUser) {
-    const uid = auth.currentUser.uid;
+  const user = auth?.currentUser;
+  if (clearCloud && user?.emailVerified) {
+    const uid = user.uid;
     const docPath = `pilot_achievements/${uid}`;
     try {
-      await deleteDoc(doc(db, 'pilot_achievements', uid));
+      await deleteDoc(doc(requireFirestore(), 'pilot_achievements', uid));
       knownCloudDocUid = null;
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, docPath);
