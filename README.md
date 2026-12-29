@@ -31,10 +31,24 @@ npm run dev
 | Command | Description |
 | --- | --- |
 | `npm run dev` | Start development server (`tsx server.ts`) |
-| `npm start` | Start server (`tsx server.ts`) |
+| `npm start` | Start server (`node server.ts`) |
+| `npm run preview` | Preview the production frontend (`vite preview`) |
+| `npm run clean` | Remove build output (`rm -rf dist`) |
 | `npm run lint` | Run TypeScript typecheck (`tsc --noEmit`) |
+| `npm test` | Run the unit tests (`tsx --test tests/unit.test.ts`) |
 | `npm run build` | Build production frontend bundle (`vite build`) |
 | `npm run journeys` | Run automated web journeys & verification suite |
+
+> **Lockfile blocker (2026-12-29):** the tracked `bun.lock` is out of sync
+> with `package.json` — it still records the older ranges for
+> `@google/genai`, `express`, `@types/express`, and `esbuild` — so
+> `bun install --frozen-lockfile` would fail today, and there is no
+> `package-lock.json`, which is why CI still runs an unpinned
+> `npm install`. To finish pinning: run `bun install` in a trusted local
+> checkout, commit the regenerated `bun.lock`, then switch CI (and the
+> Getting Started step above) to `bun install --frozen-lockfile`. No
+> lockfile was regenerated for this note because that requires running
+> the package manager against this repo's dependency tree.
 
 ## Security
 
